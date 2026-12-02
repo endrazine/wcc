@@ -225,27 +225,290 @@ learn_t *protorecords = NULL;
 */
 extern wsh_t *wsh;
 
-#ifdef __aarch64__
-#define ESR_MAGIC 0x45535201
+/* Portable fault-access classification
+ *
+ * Determine whether a SIGSEGV/SIGBUS was caused by a READ, WRITE, or
+ * EXEC access.  Returns FAULT_READ / FAULT_WRITE / FAULT_EXEC /
+ * FAULT_UNKNOWN using whichever hardware mechanism the architecture
+ * provides.  Fully async-signal-safe.
+ *
+ * Architecture support:
+ *   x86_64/i386   : page-fault error code  (gregs[REG_ERR])
+ *   AArch64       : ESR from sigcontext __reserved[]
+ *   ARM 32-bit    : DFSR from sigcontext error_code
+ *   RISC-V        : instruction decode at faulting PC
+ *   PowerPC       : DSISR + trap number
+ *   MIPS          : instruction decode at faulting PC
+ *   Other         : fault_addr == PC heuristic
+ */
 
-uint64_t get_esr_from_reserved(void *reserved, size_t reserved_size) {
-    size_t offset = 0;
-    while (offset + sizeof(struct _aarch64_ctx) <= reserved_size) {
-        struct _aarch64_ctx *hdr = (struct _aarch64_ctx *)((char *)reserved + offset);
-        if (hdr->magic == 0 && hdr->size == 0)
-            break;  // end marker
-        if (hdr->magic == ESR_MAGIC) {
-            struct esr_context *esr_ctx = (struct esr_context *)hdr;
-            return esr_ctx->esr;
-        }
-        if (hdr->size == 0)
-            break; // corrupted frame
-        offset += hdr->size;
-    }
-    return 0; // not found
+#if defined(__i386__) || defined(__amd64__)
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	unsigned long err = (unsigned long)u->uc_mcontext.gregs[REG_ERR];
+
+	/* Bit 4: instruction fetch (requires NX/XD) */
+	if (err & (1UL << 4))
+		return FAULT_EXEC;
+	/* Bit 1: write access */
+	if (err & (1UL << 1))
+		return FAULT_WRITE;
+	/* On old CPUs without NX, exec faults look like reads.
+	 * Check if fault address matches the instruction pointer. */
+	if (s->si_addr == (void *)u->uc_mcontext.gregs[REG_RIP])
+		return FAULT_EXEC;
+	return FAULT_READ;
 }
 
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+}
+
+#elif defined(__aarch64__)
+
+#ifndef ESR_MAGIC
+#define ESR_MAGIC 0x45535201
 #endif
+
+/*
+ * Walk sigcontext.__reserved[] to find the ESR_MAGIC block.
+ * The kernel stores ESR_EL1 there on SIGSEGV/SIGBUS.
+ */
+static inline uint64_t get_esr_from_reserved(void *reserved, size_t reserved_size)
+{
+	size_t offset = 0;
+	while (offset + sizeof(struct _aarch64_ctx) <= reserved_size) {
+		struct _aarch64_ctx *hdr = (struct _aarch64_ctx *)((char *)reserved + offset);
+		if (hdr->magic == 0 && hdr->size == 0)
+			break;
+		if (hdr->magic == ESR_MAGIC) {
+			struct esr_context *esr_ctx = (struct esr_context *)hdr;
+			return esr_ctx->esr;
+		}
+		if (hdr->size == 0)
+			break;
+		offset += hdr->size;
+	}
+	return 0;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	uint64_t esr = get_esr_from_reserved(
+		(void *)u->uc_mcontext.__reserved,
+		sizeof(u->uc_mcontext.__reserved));
+
+	if (esr) {
+		unsigned int ec = (esr >> 26) & 0x3F;
+
+		/* EC 0x20/0x21 = Instruction Abort (from EL0 / EL1) */
+		if (ec == 0x20 || ec == 0x21)
+			return FAULT_EXEC;
+
+		/* EC 0x24/0x25 = Data Abort — bit 6 (WnR) = write */
+		if (ec == 0x24 || ec == 0x25)
+			return (esr & (1ULL << 6)) ? FAULT_WRITE : FAULT_READ;
+	}
+
+	/* Fallback: si_addr == PC suggests exec */
+	if (s->si_addr == (void *)u->uc_mcontext.pc)
+		return FAULT_EXEC;
+
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.pc;
+}
+
+#elif defined(__arm__)
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	/*
+	 * ARM 32-bit: the kernel passes the DFSR (Data Fault Status Register)
+	 * in sigcontext.error_code.  Bit 11 = WnR (Write not Read).
+	 * Prefetch aborts have fault_addr == PC.
+	 */
+	if (s->si_addr == (void *)u->uc_mcontext.arm_pc)
+		return FAULT_EXEC;
+	if (u->uc_mcontext.error_code & (1U << 11))
+		return FAULT_WRITE;
+	return FAULT_READ;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.arm_pc;
+}
+
+#elif defined(__riscv)
+
+/*
+ * RISC-V does not expose scause to userspace signal handlers.
+ * Classify by decoding the faulting instruction at the PC.
+ */
+static inline unsigned int riscv_classify_insn(uintptr_t pc)
+{
+	uint16_t lo;
+
+	/* Read the first 2 bytes at PC.  If the low 2 bits are both
+	 * set, it is a 32-bit instruction; otherwise 16-bit compressed. */
+	lo = *(const volatile uint16_t *)pc;
+
+	if ((lo & 0x3) == 0x3) {
+		/* 32-bit instruction — opcode in bits [6:0] */
+		uint32_t insn = *(const volatile uint32_t *)pc;
+		uint8_t opcode = insn & 0x7F;
+		switch (opcode) {
+		case 0x03:                /* LOAD      */
+		case 0x07:                /* LOAD-FP   */
+			return FAULT_READ;
+		case 0x23:                /* STORE     */
+		case 0x27:                /* STORE-FP  */
+			return FAULT_WRITE;
+		case 0x2F:                /* AMO (atomic read-modify-write) */
+			return FAULT_WRITE;   /* conservatively: write */
+		}
+	} else {
+		/* 16-bit compressed (RVC) — opcode in bits [1:0] + funct3 [15:13] */
+		uint8_t op  = lo & 0x3;
+		uint8_t f3  = (lo >> 13) & 0x7;
+		if (op == 0x0) {
+			/* C.LW, C.FLW, C.LD, C.FLD, C.LQ */
+			if (f3 == 0x2 || f3 == 0x3 || f3 == 0x1 || f3 == 0x6)
+				return FAULT_READ;
+			/* C.SW, C.FSW, C.SD, C.FSD, C.SQ */
+			if (f3 == 0x5 || f3 == 0x7 || f3 == 0x4)
+				return FAULT_WRITE;
+		} else if (op == 0x2) {
+			/* C.LWSP, C.FLWSP, C.LDSP, C.FLDSP */
+			if (f3 == 0x2 || f3 == 0x3 || f3 == 0x1)
+				return FAULT_READ;
+			/* C.SWSP, C.FSWSP, C.SDSP, C.FSDSP */
+			if (f3 == 0x5 || f3 == 0x6 || f3 == 0x7)
+				return FAULT_WRITE;
+		}
+	}
+
+	return FAULT_UNKNOWN;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.__gregs[REG_PC];
+
+	/* Exec fault: si_addr == PC */
+	if (s->si_addr == (void *)pc)
+		return FAULT_EXEC;
+
+	/* Decode the faulting instruction */
+	return riscv_classify_insn(pc);
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.__gregs[REG_PC];
+}
+
+#elif defined(__powerpc__) || defined(__powerpc64__) || defined(__ppc__)
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	/*
+	 * PPC: the kernel passes pt_regs in the mcontext.
+	 *   trap = 0x400 (ISI) -> instruction fetch
+	 *   trap = 0x300 (DSI) -> data access; DSISR bit 25 = store
+	 */
+	struct pt_regs *regs = u->uc_mcontext.regs;
+	unsigned long trap = regs->trap;
+
+	if (trap == 0x400)
+		return FAULT_EXEC;
+	if (trap == 0x300) {
+		if (regs->dsisr & (1UL << 25))
+			return FAULT_WRITE;
+		return FAULT_READ;
+	}
+
+	/* Fallback for other trap types */
+	if (s->si_addr == (void *)regs->nip)
+		return FAULT_EXEC;
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.regs->nip;
+}
+
+#elif defined(__mips__) || defined(__mips64__)
+
+/*
+ * MIPS does not expose the Cause register to userspace.
+ * Decode the faulting instruction at PC.
+ */
+static inline unsigned int mips_classify_insn(uintptr_t pc)
+{
+	uint32_t insn = *(const volatile uint32_t *)pc;
+	uint8_t opcode = (insn >> 26) & 0x3F;
+
+	switch (opcode) {
+	/* Loads */
+	case 0x20: case 0x21: case 0x23: case 0x24:
+	case 0x25: case 0x26: case 0x27: case 0x37:
+	case 0x1A: case 0x36: case 0x31: case 0x35:
+	case 0x32: case 0x33: case 0x3A:
+		return FAULT_READ;
+	/* Stores */
+	case 0x28: case 0x29: case 0x2B: case 0x2A:
+	case 0x2E: case 0x3F: case 0x39: case 0x3D:
+	case 0x3E:
+		return FAULT_WRITE;
+	}
+	return FAULT_UNKNOWN;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.pc;
+
+	if (s->si_addr == (void *)pc)
+		return FAULT_EXEC;
+
+	return mips_classify_insn(pc);
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.pc;
+}
+
+#else
+/* Generic fallback */
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	(void)u;
+	(void)signal;
+	(void)s;
+	/*
+	 * Best-effort heuristic: without architecture-specific fault info,
+	 * we cannot reliably distinguish read from write.
+	 */
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	(void)u;
+	return 0;
+}
+
+#endif /* architecture dispatch for classify_fault / get_fault_pc */
 
 #ifndef __GLIBC__
 #include <dlfcn.h>
@@ -5132,12 +5395,11 @@ void traphandler(int signal, siginfo_t * s, void *ptr)
 		/**
 		* This is an unhandled exception : exit
 		*/
-		if (u->uc_mcontext.gregs[REG_ERR] & 0x2) {
-			hfault = "WRITE";
-		} else if (s->si_addr == (void *)u->uc_mcontext.gregs[REG_RIP]) {
-			hfault = "EXEC";
-		} else {
-			hfault = "READ";
+		{
+			unsigned int tf = classify_fault(signal, s, u);
+			hfault = (tf == FAULT_WRITE) ? "WRITE" :
+			         (tf == FAULT_EXEC)  ? "EXEC"  :
+			         (tf == FAULT_READ)  ? "READ"  : "UNKNOWN";
 		}
 		signame = signaltoname(signal);
 
@@ -5417,12 +5679,16 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	unsigned int r = 0;
 	char *accesscolor = "";
 
-#if defined(__i386__) || defined(__amd64__)
-
 	/**
 	* Globals tracing: intercept before longjmp
 	* If the fault address is within a protected data section,
 	* log the access, mprotect the page +rwx, set TF, and return.
+	*
+	* The classification (classify_fault) is portable across all
+	* architectures.  The single-step re-protection mechanism
+	* (setting the x86 Trace Flag) is currently x86-only; on other
+	* architectures the page stays unprotected until the next
+	* globals_protect_sections() cycle.
 	*/
 	if (wsh->trace_globals && signal == SIGSEGV && s->si_addr) {
 		static volatile int in_globals_handler = 0;
@@ -5487,12 +5753,8 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 						if (target_sym) got_target_name = target_sym->symbol;
 					}
 					gfault = FAULT_CALL;
-				} else if (u->uc_mcontext.gregs[REG_ERR] & 0x2) {
-					gfault = FAULT_WRITE;
-				} else if (s->si_addr == (void*)u->uc_mcontext.gregs[REG_RIP]) {
-					gfault = FAULT_EXEC;
 				} else {
-					gfault = FAULT_READ;
+					gfault = classify_fault(signal, s, u);
 				}
 
 				// Resolve the faulting data address to a global variable
@@ -5502,13 +5764,13 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 				// Classify whether the instruction uses an atomic/locked
 				// access (LOCK prefix on x86, LDXR/STXR on ARM, etc.).
 				// Reads instruction bytes from .text — always r-x, safe here.
-				int gatomic = is_got_access ? 0 : classify_atomic((void *)u->uc_mcontext.gregs[REG_RIP]);
+				int gatomic = is_got_access ? 0 : classify_atomic((void *)get_fault_pc(u));
 
 				// Log the access
 				if (wsh->globals_log && wsh->globals_log_count < GLOBALS_LOG_MAX) {
 					global_access_t *entry = &wsh->globals_log[wsh->globals_log_count];
 					entry->addr = gaddr;
-					entry->rip = u->uc_mcontext.gregs[REG_RIP];
+					entry->rip = get_fault_pc(u);
 					entry->fault = gfault;
 					entry->is_atomic = gatomic;
 					entry->section_name = gp->name;
@@ -5528,7 +5790,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 				// stack buffers, _ha_* helpers, and write(2).
 				if (wsh->opt_verbosetrace) {
 					char *gmode = is_got_access ? "C" : gatomic ? "A" : (gfault == FAULT_WRITE) ? "W" : (gfault == FAULT_READ) ? "R" : "X";
-					symbols_t *sym = symbol_from_addr(u->uc_mcontext.gregs[REG_RIP]);
+					symbols_t *sym = symbol_from_addr(get_fault_pc(u));
 
 					// Name the variable/call target
 					char gwhat[256];
@@ -5574,12 +5836,12 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 					if (sym) {
 						p += _ha_str(gbuf+p, R, sym->symbol);
 						p += _ha_str(gbuf+p, R, "()+");
-						p += _ha_dec(gbuf+p, R, (unsigned long long)(u->uc_mcontext.gregs[REG_RIP] - sym->addr));
+						p += _ha_dec(gbuf+p, R, (unsigned long long)(get_fault_pc(u) - sym->addr));
 						p += _ha_str(gbuf+p, R, "\t");
 						p += _ha_str(gbuf+p, R, sym->libname);
 					} else {
-						p += _ha_str(gbuf+p, R, "rip:0x");
-						p += _ha_hex(gbuf+p, R, (unsigned long long)u->uc_mcontext.gregs[REG_RIP]);
+						p += _ha_str(gbuf+p, R, "pc:0x");
+						p += _ha_hex(gbuf+p, R, (unsigned long long)get_fault_pc(u));
 					}
 					p += _ha_str(gbuf+p, R, "\n");
 					#undef R
@@ -5591,7 +5853,14 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 				mprotect((void*)page, globals_cached_pagesize, PROT_READ | PROT_WRITE | PROT_EXEC);
 
 				// Set Trace Flag so we trap after one instruction
+#if defined(__i386__) || defined(__amd64__)
 				u->uc_mcontext.gregs[REG_EFL] |= 0x100;
+#else
+				// TODO: on non-x86, implement single-step via
+				// ptrace or hardware breakpoints.  For now the
+				// page stays unprotected until the next
+				// globals_protect_sections() cycle.
+#endif
 
 				in_globals_handler = 0;
 				return; // Return to re-execute the faulting instruction
@@ -5636,21 +5905,28 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	/**
 	* Get access type
 	*/
-	if (u->uc_mcontext.gregs[REG_ERR] & 0x2) {
-		fault = FAULT_WRITE;	// Write fault
+	fault = classify_fault(signal, s, u);
+	switch (fault) {
+	case FAULT_WRITE:
 		hfault = "Write";
 		r = 2;
 		accesscolor = YELLOW;
-	} else if (s->si_addr == (void*)u->uc_mcontext.gregs[REG_RIP]) {
-		fault = FAULT_EXEC;	// Exec fault
+		break;
+	case FAULT_EXEC:
 		hfault = "Exec";
 		r = 4;
 		accesscolor = RED;
-	} else {
-		fault = FAULT_READ;	// Read fault
+		break;
+	case FAULT_READ:
 		hfault = "Read";
 		r = 1;
 		accesscolor = GREEN;
+		break;
+	default:
+		hfault = "Unknown";
+		r = 8;
+		accesscolor = BLUE;
+		break;
 	}
 
 	/**
@@ -5671,8 +5947,11 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	if ((wsh->totsignals == 0) || (wsh->opt_verbose)) {
 		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, s->si_addr, sicode);
 
-		if((fault != FAULT_EXEC)||(!msync(u->uc_mcontext.gregs[REG_RIP]&~0xfff, getpagesize(), 0))){	// Avoid segfaults on generating backtraces...
-			print_backtrace();
+		{
+			uintptr_t _pc = get_fault_pc(u);
+			if ((fault != FAULT_EXEC) && (fault != FAULT_UNKNOWN) && _pc && !msync((void *)(_pc & ~0xfffUL), getpagesize(), 0)) {
+				print_backtrace();
+			}
 		}
 
 	}
@@ -5683,7 +5962,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		wsh->faultaddr = s->si_addr;
 		wsh->reason = r;
 		memcpy(wsh->errcontext, u, sizeof(ucontext_t));
-		wsh->btcaller = u->uc_mcontext.gregs[REG_RIP];
+		wsh->btcaller = get_fault_pc(u);
 	}
 
 	if (!wsh->firsterrno) {
@@ -5694,103 +5973,8 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	wsh->globalsignals += 1;
 
 #ifdef DEBUG
-	fprintf(stderr, "FATAL ERROR: Instruction Pointer 0x%012llx addr:%012llx\n", u->uc_mcontext.gregs[REG_RIP], s->si_addr);
+	fprintf(stderr, "FATAL ERROR: Instruction Pointer 0x%012lx addr:%012lx\n", (unsigned long)get_fault_pc(u), (unsigned long)s->si_addr);
 #endif
-
-#elif defined(__aarch64__)
-
-	fault = FAULT_UNKNOWN;	// Unknown fault
-	hfault = "Unknown";
-	r = 8;
-	accesscolor = BLUE;
-    
-	/**
-	* Get signal name
-	*/
-	signame = signaltoname(signal);
-
-	/**
-	* Get signal code
-	*/
-	sicode = sicode_strerror(signal, s);
-	if (!sicode) {
-		memset(defsicode, 0x00, 200);
-		snprintf(defsicode, 199, "Error code %d", s->si_code);
-		sicode = defsicode;
-	}
-
-	if ((wsh->totsignals == 0) || (wsh->opt_verbose)) {
-		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, s->si_addr, sicode);
-
-		if((fault != FAULT_EXEC)&&(fault != FAULT_UNKNOWN)&&(u->uc_mcontext.pc&~0xfff)&&(!msync(u->uc_mcontext.pc&~0xfff, getpagesize(), 0))){	// Avoid segfaults on generating backtraces...
-			print_backtrace();
-		}
-	}
-
-	if (!wsh->totsignals) {	// Save informations relative to first signal
-		wsh->firstsignal = signal;
-		wsh->firstsicode = s->si_code;
-		wsh->faultaddr = s->si_addr;
-		wsh->reason = r;
-		memcpy(wsh->errcontext, u, sizeof(ucontext_t));
-		wsh->btcaller = u->uc_mcontext.pc;
-	}
-
-	if (!wsh->firsterrno) {
-		wsh->firsterrno = errno;
-	}			// Save first errno as firsterrno (treated separately)
-
-	wsh->totsignals += 1;
-	wsh->globalsignals += 1;
-
-#else	// Non intel, non Aarch64
-
-
-	/**
-	* Get access type
-	*/
-	fault = FAULT_UNKNOWN;	// Unknown fault
-	hfault = "Unknown";
-	r = 8;
-	accesscolor = BLUE;
-
-	/**
-	* Get signal name
-	*/
-	signame = signaltoname(signal);
-
-	/**
-	* Get signal code
-	*/
-	sicode = sicode_strerror(signal, s);
-	if (!sicode) {
-		memset(defsicode, 0x00, 200);
-		snprintf(defsicode, 199, "Error code %d", s->si_code);
-		sicode = defsicode;
-	}
-
-	if ((wsh->totsignals == 0) || (wsh->opt_verbose)) {
-		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, s->si_addr, sicode);
-
-	}
-
-	if (!wsh->totsignals) {	// Save informations relative to first signal
-		wsh->firstsignal = signal;
-		wsh->firstsicode = s->si_code;
-		wsh->faultaddr = s->si_addr;
-		wsh->reason = r;
-		memcpy(wsh->errcontext, u, sizeof(ucontext_t));
-//		wsh->btcaller = u->uc_mcontext.gregs[REG_RIP];
-	}
-
-	if (!wsh->firsterrno) {
-		wsh->firsterrno = errno;
-	}			// Save first errno as firsterrno (treated separately)
-
-	wsh->totsignals += 1;
-	wsh->globalsignals += 1;
-
-#endif // end of non Intel
 
 	/**
 	* Restore execution from known good point
