@@ -42,7 +42,9 @@
 #include <regex.h>
 #include <link.h>
 #include <sys/syscall.h>
-#include <asm/prctl.h>      /* ARCH_GET_FS / ARCH_GET_GS */
+#if defined(__x86_64__) || defined(__i386__)
+#include <asm/prctl.h>
+#endif
 #include <dirent.h>
 #include <linux/capability.h>
 
@@ -2899,7 +2901,8 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 	if(arg[argn] == 0xffffffff){ return 0; }
 	if(arg[argn] == 0x7fffffff){ return 0; }
 
-	s = symbol_from_addr(arg[0]);
+	s = public_symbol_from_addr(arg[0]);
+	if (!s) { s = symbol_from_addr(arg[0]); }
 
 	if(!wsh->learnfile){
 		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
@@ -4239,7 +4242,6 @@ void parse_dyn(struct link_map *map)
 {
 	Elf_Dyn *dyn;
 	unsigned int cnt = 0;
-	unsigned int done = 0;
 
 	char *dynstr = 0;
 	Elf_Sym *dynsym = 0;
@@ -4256,7 +4258,7 @@ void parse_dyn(struct link_map *map)
 	/**
 	* Walk the array of ELF_Dyn once looking for critical sections
 	*/
-	while ((dyn) && (!done)) {
+	while ((dyn) && (dyn->d_tag != DT_NULL)) {
 		cnt++;
 
 		switch (dyn->d_tag) {
@@ -4325,11 +4327,30 @@ void parse_dyn(struct link_map *map)
 //                      pltsz  = dyn->d_un.d_val / 16;
 			break;
 		default:
-			done = 1;
 			break;
 		}
 		dyn += 1;
 	}
+
+	/*
+	 * Fix for RISC-V (and potentially other arches): validate that dynsym
+	 * and dynstr point to accessible memory. On some platforms, the glibc
+	 * dynamic linker does not relocate DT_STRTAB/DT_SYMTAB values in the
+	 * .dynamic section in-place. They remain as file-relative VMAs pointing
+	 * to low, unmapped addresses. Detect this via msync and add the
+	 * library's load bias (l_addr) to get the runtime address.
+	 */
+	if (dynsym && msync((unsigned long)dynsym & ~0xfff, 4096, 0) != 0) {
+		if (wsh->opt_verbose) {
+			printf("    * parse_dyn: dynsym %p not mapped, adding l_addr=0x%lx\n",
+			       (void*)dynsym, (unsigned long)map->l_addr);
+		}
+		dynsym = (Elf_Sym *)((unsigned long)dynsym + map->l_addr);
+		if (dynstr) {
+			dynstr = (char *)((unsigned long)dynstr + map->l_addr);
+		}
+	}
+
 	scan_syms(dynstr, dynsym, dynstrsz, map->l_name, 0);
 }
 
@@ -6880,10 +6901,10 @@ int ralloc(lua_State * L)
 
 	sz = getpagesize();
 
-	baseaddr = (default_poison + global_xalloc)*0x1010101000; //0x81818181000-0x1000
+	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER;
 	ptr = mmap(baseaddr, sz, PROT_WRITE|PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 
-	if(ptr == 0){
+	if(ptr == MAP_FAILED){
 		fprintf(stderr, "ERROR: malloc() : %s",strerror(errno));
 		return 0;
 	}
@@ -6939,10 +6960,10 @@ int xalloc(lua_State * L)
 
 	sz = getpagesize()*3;
 
-	baseaddr = (default_poison + global_xalloc)*0x1010101000-0x1000; //0x616161616000
+	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER-0x1000;
 	ptr = mmap(baseaddr, sz, PROT_WRITE|PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 
-	if(ptr == 0){
+	if(ptr == MAP_FAILED){
 		fprintf(stderr, "ERROR: malloc() : %s",strerror(errno));
 		return 0;
 	}

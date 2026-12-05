@@ -268,6 +268,36 @@
 
 #define default_poison 0x61
 
+/**
+* Address multiplier for xalloc/ralloc marker pages.
+*
+* The poison byte is multiplied by this value to produce a base address
+* for MAP_FIXED mmap, so the poison is visible in fault addresses
+* (e.g. 0x61 * multiplier → 0x61616161000 on 48-bit VA).
+*
+* The result must fit in the user virtual address space:
+*   x86_64, AArch64 (48-bit VA):  0x1010101000  → max 0xFF0FF0FF000
+*   RISC-V Sv39 (39-bit VA):      0x1000000     → max 0xFF000000
+*   MIPS32, ARM32 (32-bit VA):    0x100000      → max 0xFF00000
+*
+* We use sizeof(void*) to pick the right tier at compile time.
+* 64-bit architectures with < 48-bit VA (Sv39) need detection;
+* we default to the conservative 0x1000000 for all non-x86_64
+* 64-bit targets, which fits any VA >= 32 bits and still puts
+* the poison byte at a recognizable position.
+*/
+#if defined(__x86_64__)
+#define XALLOC_ADDR_MULTIPLIER 0x1010101000UL
+#elif UINTPTR_MAX > 0xFFFFFFFFUL
+/* 64-bit but not x86_64: AArch64, RISC-V, MIPS64, PPC64, etc.
+ * Use conservative multiplier that fits even in 39-bit VA (Sv39).
+ * poison 0x61 → 0x61000000, leaves room up to 0x3FFFFFFFFF. */
+#define XALLOC_ADDR_MULTIPLIER 0x1000000UL
+#else
+/* 32-bit: ARM32, MIPS32, i386, etc. */
+#define XALLOC_ADDR_MULTIPLIER 0x100000UL
+#endif
+
 #define SIGSTKFLT 16
 
 /**
