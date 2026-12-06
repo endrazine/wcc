@@ -832,8 +832,16 @@ unsigned int ltrace(void)
 
 /**
 * Scan a symbol, save it to linked list
+*
+* bind_hint: ELF binding (STB_*) of the symbol as read from the library's
+* own .dynsym, or -1 if unknown. dladdr1() returns the symbol table entry
+* of *whichever* alias the dynamic linker picks for an address, so for weak
+* aliases (e.g. aarch64 glibc: bcmp/memcmp, index/strchr, rindex/strrchr)
+* the binding it reports belongs to a different name. When the caller knows
+* the real binding, it must win: public_symbol_from_addr() relies on it to
+* prefer the standard (Global) name over its weak alias.
 */
-int scan_symbol(char *symbol, char *libname)
+int scan_symbol(char *symbol, char *libname, int bind_hint)
 {
 	struct link_map *handle;
 	Dl_info dli;
@@ -859,7 +867,9 @@ int scan_symbol(char *symbol, char *libname)
 		stype = ELF_ST_TYPE(s->st_info);
 		htype = symbol_totype(stype);
 
-		sbind = ELF_ST_BIND(s->st_info);
+		// s may describe another alias at the same address: trust the
+		// caller's binding for *this* name when it has one.
+		sbind = (bind_hint >= 0) ? (unsigned int)bind_hint : ELF_ST_BIND(s->st_info);
 		hbind = symbol_tobind(sbind);
 
 		retv = add_symbol(symbol, libname, htype, hbind, s->st_value, s->st_size, ret);
@@ -868,7 +878,7 @@ int scan_symbol(char *symbol, char *libname)
 	if (dladdr((void*)ret, &dli)) {
 		stype = 2; // Assume STT_FUNC
 		htype = symbol_totype(stype);
-		sbind = 1; // Assume global
+		sbind = (bind_hint >= 0) ? (unsigned int)bind_hint : 1; // Default: assume global
 		hbind = symbol_tobind(sbind);
 
 		retv = add_symbol(symbol, libname, htype, hbind, (unsigned long)ret - (unsigned long)dli.dli_fbase, 0, ret); // size=0
@@ -4216,9 +4226,9 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 snprintf(luacmd,1023, "function %s (a, b, c, d, e, f, g, h) j,k = libcall(%s, a, b, c, d, e, f, g, h); return j, k; end\n", demangled, newname);
                 luabuff_append(luacmd);
                 free(luacmd);
-                scan_symbol(demangled, libname);
+                scan_symbol(demangled, libname, ELF_ST_BIND(sym->st_info));
             } else {
-                if((!scan_symbol(symname, libname))&&(msync(address &~0xfff,4096,0) == 0)) {
+                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync(address &~0xfff,4096,0) == 0)) {
                     lua_pushlstring(wsh->L, (char *) address, sym->st_size);
                     lua_setglobal(wsh->L, symname);
                 }
