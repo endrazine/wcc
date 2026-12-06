@@ -1721,6 +1721,81 @@ extern size_t __libc_ifunc_impl_list (const char *name, struct libc_ifunc_impl *
 
 #ifdef __GLIBC__
 /**
+* Return the ELF binding (STB_*) of symbol 'name' as exported by the loaded
+* object 'lm', or -1 if it cannot be found. Looks the name up in the object's
+* own .dynsym through DT_GNU_HASH (or DT_HASH, e.g. on MIPS), so it does not
+* depend on which alias dladdr() would report for a shared address.
+*/
+static int dynsym_bind_by_name(struct link_map *lm, const char *name)
+{
+	ElfW(Dyn) *d = 0;
+	ElfW(Sym) *symtab = 0;
+	const char *strtab = 0;
+	const uint32_t *gnuhash = 0, *sysvhash = 0;
+
+	if (!lm || !lm->l_ld || !name) { return -1; }
+
+	for (d = lm->l_ld; d->d_tag != DT_NULL; d++) {
+		// Some architectures (RISC-V, MIPS) keep .dynamic read-only:
+		// d_ptr is then still an unrelocated offset from the load base.
+		uintptr_t p = (uintptr_t) d->d_un.d_ptr;
+		if (p < (uintptr_t) lm->l_addr) { p += (uintptr_t) lm->l_addr; }
+
+		switch (d->d_tag) {
+		case DT_SYMTAB:   symtab   = (ElfW(Sym) *) p; break;
+		case DT_STRTAB:   strtab   = (const char *) p; break;
+		case DT_GNU_HASH: gnuhash  = (const uint32_t *) p; break;
+		case DT_HASH:     sysvhash = (const uint32_t *) p; break;
+		default: break;
+		}
+	}
+	if (!symtab || !strtab) { return -1; }
+
+	if (gnuhash) {
+		uint32_t nbuckets = gnuhash[0], symoffset = gnuhash[1], bloom_size = gnuhash[2];
+		const uint32_t *buckets = (const uint32_t *) ((const ElfW(Addr) *) &gnuhash[4] + bloom_size);
+		const uint32_t *chain = buckets + nbuckets;
+		uint32_t h = 5381, idx = 0;
+		const unsigned char *c = (const unsigned char *) name;
+
+		if (!nbuckets) { return -1; }
+		while (*c) { h = (h << 5) + h + *c++; }
+
+		idx = buckets[h % nbuckets];
+		if (idx < symoffset) { return -1; }
+		for (;; idx++) {
+			uint32_t ch = chain[idx - symoffset];
+			if (((h | 1) == (ch | 1)) && !strcmp(name, strtab + symtab[idx].st_name)) {
+				return ELF_ST_BIND(symtab[idx].st_info);
+			}
+			if (ch & 1) { break; }
+		}
+		return -1;
+	}
+
+	if (sysvhash) {
+		uint32_t nbucket = sysvhash[0], h = 0, g = 0, idx = 0;
+		const uint32_t *bucket = &sysvhash[2], *chain = &sysvhash[2 + nbucket];
+		const unsigned char *c = (const unsigned char *) name;
+
+		if (!nbucket) { return -1; }
+		while (*c) {
+			h = (h << 4) + *c++;
+			g = h & 0xf0000000;
+			if (g) { h ^= g >> 24; }
+			h &= ~g;
+		}
+		for (idx = bucket[h % nbucket]; idx != STN_UNDEF; idx = chain[idx]) {
+			if (!strcmp(name, strtab + symtab[idx].st_name)) {
+				return ELF_ST_BIND(symtab[idx].st_info);
+			}
+		}
+	}
+
+	return -1;
+}
+
+/**
 * Load Indirect functions
 */
 int load_indirect_functions(lua_State * L)
@@ -1739,7 +1814,15 @@ int load_indirect_functions(lua_State * L)
 	Elf64_Sym *mydlsym = calloc(1, sizeof(Elf64_Sym));
 #ifdef __GLIBC__
 	if (dladdr1(addr, &info, (void **) &mydlsym, RTLD_DL_SYMENT)) {
-		retv = add_symbol(*function_name, info.dli_fname, "Function", "Global", dlsym(NULL, *function_name)-info.dli_fbase, 8, dlsym(NULL, *function_name));
+		// Register the name with its real binding: the list holds both
+		// standard names and their weak BSD aliases (memcmp/bcmp,
+		// strchr/index, strrchr/rindex) resolving to the same address, and
+		// public_symbol_from_addr() needs Global vs Weak to pick the
+		// standard one.
+		struct link_map *lm = 0;
+		int bind = dladdr1(addr, &info, (void **) &lm, RTLD_DL_LINKMAP) ? dynsym_bind_by_name(lm, *function_name) : -1;
+		char *hbind = symbol_tobind(bind >= 0 ? bind : STB_GLOBAL);
+		retv = add_symbol(*function_name, info.dli_fname, "Function", hbind ? hbind : "Global", dlsym(NULL, *function_name)-info.dli_fbase, 8, dlsym(NULL, *function_name));
 #else
 	if (dladdr(addr, &info)) {
 		retv = add_symbol(entries[i].name, info.dli_fname, "Function", "Global", (void*)((uintptr_t)entries[i].fn)-info.dli_fbase, 0, (void*)((uintptr_t)entries[i].fn));
