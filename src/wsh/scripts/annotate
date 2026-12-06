@@ -510,7 +510,11 @@ function testfunc(f, num)
 	end
 
 	-- Run random test cases (each in a forked child)
-        math.randomseed(os.time())
+	-- Honor -s <seed> for reproducible runs; fall back to os.time().
+	-- This parent RNG drives every row pick and per-call seed below, and
+	-- children inherit its state at fork(), so a fixed seed makes the whole
+	-- fuzzing sequence deterministic.
+	if wsh_seed_set == 1 then math.randomseed(wsh_seed) else math.randomseed(os.time()) end
 	maxnum = 0
 	if num ~= nil then maxnum = num end
 	for n=0,maxnum do
@@ -537,7 +541,7 @@ end
 
 function testlib(name, num)
 	local world = functions("",name,1)
-	math.randomseed(os.time())
+	if wsh_seed_set == 1 then math.randomseed(wsh_seed) else math.randomseed(os.time()) end
 	shuffle(world)
 	for x,v in pairs(world) do
 		print(" [*] Testing", x, v)
