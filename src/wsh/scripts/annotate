@@ -465,6 +465,29 @@ end
 -- Since we never call fprintf/glibc-init-triggering functions,
 -- glibc wide-char state stays uninitialized throughout.
 -- ============================================================
+-- Reap one trial child, and only that child.
+--
+-- waitpid() is a libc call made through libcall(), which arms the per-call
+-- timeout (WSH_TIMEOUT). When a trial outlives it (routine on slow targets,
+-- e.g. a 580MHz MIPS), waitpid() is interrupted by SIGALRM and returns early.
+-- testfunc() then used to fork the next trial while the previous one was still
+-- running: trials piled up, competed for the CPU (slowing each other down
+-- further) and left zombies behind. Retry until this child is reaped; after
+-- WSH_TRIAL_MAX interrupted waits (default 6), kill it and reap it.
+local function reap_trial(pid, wstatus)
+	if pid == nil or pid <= 0 then return end
+	local maxtries = tonumber(os.getenv("WSH_TRIAL_MAX") or "") or 6
+	local tries = 0
+	while waitpid(pid, wstatus, 0) ~= pid do
+		tries = tries + 1
+		if tries >= maxtries then
+			kill(pid, 9)
+			while waitpid(pid, wstatus, 0) ~= pid do end
+			return
+		end
+	end
+end
+
 function testfunc(f, num)
 
 	local n, maxnum
@@ -506,7 +529,7 @@ function testfunc(f, num)
 			pcall(annotate, f, testarg.arg1[n], testarg.arg2[n], testarg.arg3[n], testarg.arg4[n], testarg.arg5[n], testarg.arg6[n], 0, 0)
 			_exit(0)
 		end
-		waitpid(pid, wstatus, 0)
+		reap_trial(pid, wstatus)
 	end
 
 	-- Run random test cases (each in a forked child)
@@ -532,7 +555,7 @@ function testfunc(f, num)
 			pcall(annotate, f, testarg.arg1[r1], testarg.arg2[r2], testarg.arg3[r3], testarg.arg4[r4], testarg.arg5[r5], testarg.arg6[r6], seed, 50)
 			_exit(0)
 		end
-		waitpid(pid, wstatus, 0)
+		reap_trial(pid, wstatus)
 	end
 
 	print(" [*] all tests done (" .. maxnum + num_deterministic .. " calls)")
