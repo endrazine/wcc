@@ -3844,7 +3844,19 @@ skipmsync:
 	/**
 	* Learn prototypes
 	*/
+#if UINTPTR_MAX > 0xFFFFFFFFUL
 	if((wsh->reason)&&(wsh->faultaddr >= 0x40000000)&&(wsh->faultaddr <= 0x7f0000000000)){
+#else
+	/*
+	* 32-bit: xalloc()/ralloc() test buffers are mapped at
+	* (default_poison + n) * XALLOC_ADDR_MULTIPLIER = 0x06100000 and up, far
+	* below 0x40000000. The 64-bit lower bound silently discarded every fault
+	* on them (only the 0x4X4X4X4X constants could ever produce a TAG). Use
+	* the lowest possible xalloc() mapping as the floor instead; 64-bit
+	* targets keep the original bounds so their results are unchanged.
+	*/
+	if((wsh->reason)&&(wsh->faultaddr >= ((unsigned long)default_poison * XALLOC_ADDR_MULTIPLIER - 0x1000))){
+#endif
 		learn_proto(arg, wsh->faultaddr, wsh->reason);
 	}
 
@@ -6172,6 +6184,33 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		sicode = defsicode;
 	}
 
+	/**
+	* Record the first signal BEFORE printing anything.
+	*
+	* The report below calls fprintf() and print_backtrace(), and
+	* backtrace_symbols() mallocs. When the function under test has just
+	* trashed the heap (e.g. memcpy() with a heap destination and a huge
+	* length), that malloc() hits a glibc assertion and abort()s; the
+	* re-entrant SIGABRT then longjmp()s out through the in_fault guard. With
+	* the bookkeeping placed after the report, the fault (signal, address,
+	* READ/WRITE reason) was lost and the trial learned nothing. Pure stores,
+	* no allocation: safe here.
+	*/
+	if (!wsh->totsignals) {	// Save informations relative to first signal
+		wsh->firstsignal = signal;
+		wsh->firstsicode = s->si_code;
+		wsh->faultaddr = s->si_addr;
+		wsh->reason = r;
+		if (wsh->errcontext) {
+			memcpy(wsh->errcontext, u, sizeof(ucontext_t));
+		}
+		wsh->btcaller = get_fault_pc(u);
+	}
+
+	if (!wsh->firsterrno) {
+		wsh->firsterrno = errno;
+	}			// Save first errno as firsterrno (treated separately)
+
 	if ((wsh->totsignals == 0) || (wsh->opt_verbose)) {
 		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, s->si_addr, sicode);
 
@@ -6183,19 +6222,6 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		}
 
 	}
-
-	if (!wsh->totsignals) {	// Save informations relative to first signal
-		wsh->firstsignal = signal;
-		wsh->firstsicode = s->si_code;
-		wsh->faultaddr = s->si_addr;
-		wsh->reason = r;
-		memcpy(wsh->errcontext, u, sizeof(ucontext_t));
-		wsh->btcaller = get_fault_pc(u);
-	}
-
-	if (!wsh->firsterrno) {
-		wsh->firsterrno = errno;
-	}			// Save first errno as firsterrno (treated separately)
 
 	wsh->totsignals += 1;
 	wsh->globalsignals += 1;
