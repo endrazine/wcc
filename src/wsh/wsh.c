@@ -217,7 +217,11 @@ void init_struct2c(lua_State * L);
 #define ELFMACHINE  EM_386
 #define CS_MODE     CS_MODE_32
 #define RELOC_MODE  RELOC_X86_32
-#define EXTRA_VDSO  "linux-gate.so.1"
+#if defined(__i386__)
+#define EXTRA_VDSO  "linux-gate.so.1"	// i386 only
+#else
+#define EXTRA_VDSO  "linux-vdso.so.1"	// MIPS, ARM32, PPC32, ...
+#endif
 #endif
 
 learn_t *protorecords = NULL;
@@ -226,6 +230,27 @@ learn_t *protorecords = NULL;
 * Main wsh context
 */
 extern wsh_t *wsh;
+
+/**
+* libcall() state shared with the signal handlers.
+*
+* wsh_in_call       : set only while the function under test runs (f() in
+*                     libcall). Faults and timeouts are attributed to that
+*                     function ONLY when this is set.
+* wsh_in_post       : set while libcall() analyses the result (string probe,
+*                     result table, storerun()). A fault here is a wsh bug, not
+*                     a property of the function under test, and must not be
+*                     recorded as its first signal / fault address / reason.
+* wsh_internal_fault: an internal fault already happened in this libcall();
+*                     a second one aborts instead of looping.
+* wsh_call_timeout  : per-call timeout in seconds (env WSH_TIMEOUT, default 3).
+*                     Slow targets (e.g. 580MHz MIPS with FPU emulation) need
+*                     much more than the x86-tuned default.
+*/
+static volatile sig_atomic_t wsh_in_call = 0;
+static volatile sig_atomic_t wsh_in_post = 0;
+static volatile sig_atomic_t wsh_internal_fault = 0;
+static unsigned int wsh_call_timeout = 3;
 
 /* Portable fault-access classification
  *
@@ -3572,6 +3597,43 @@ void *mymemset(void *s, int c, size_t n)
 #endif
 
 /**
+* Is p a NUL-terminated ASCII string that ends inside the 4096-byte window
+* starting at p's page (the window the caller verified with msync)?
+*
+* Never reads past that window. The previous unbounded strlen() walked off
+* the end of xalloc() buffers on 32-bit targets: xalloc() fills buffers with
+* their own address, which on 64-bit always contains 0x00 bytes (so the
+* "string" terminated quickly) but on 32-bit (e.g. 0x06f00ff0) may contain
+* none, so strlen() ran into the PROT_NONE guard page and wsh faulted inside
+* its own post-processing -- recorded as a bogus READ fault of the function
+* under test (e.g. any __*_chk returning its destination buffer).
+*/
+#ifdef HAS_ASAN
+ATTRIBUTE_NO_SANITIZE_ADDRESS
+#endif
+static int ret_is_page_string(const char *p)
+{
+	size_t room = 4096 - ((uintptr_t)p & 0xfff);
+	size_t len = 0;
+
+	while ((len < room) && p[len]) {
+		if (!isascii((unsigned char)p[len])) {
+			return 0;
+		}
+		len++;
+	}
+	if (len == room) {
+		return 0;	// no terminator before end of window: treat as pointer
+	}
+#ifdef HAS_ASAN
+	if (len == 0) {
+		return 0;	// preserve previous ASAN behaviour: "" is not a string
+	}
+#endif
+	return 1;
+}
+
+/**
 * Main wrapper around a library call.
 * This function returns 9 values: ret (returned by library call), errno, firstsignal, total number of signals, firstsicode, firsterrno, faultaddr, reason, context
 */
@@ -3585,7 +3647,13 @@ static int libcall(lua_State * L)
 	int argnum = 0;
 	static void *base_ptr = 0;
 
-	alarm(3);
+	// Save the caller's post-processing state: Lua code run from storerun()
+	// may itself go through libcall() (nested call).
+	sig_atomic_t saved_post = wsh_in_post;
+	wsh_in_post = 0;
+	wsh_internal_fault = 0;
+
+	alarm(wsh_call_timeout);
 
 	for (i = 0; i < 10; i++) {
 		if (lua_isnil(L, i + 1)) {
@@ -3666,11 +3734,25 @@ static int libcall(lua_State * L)
 			globals_protect_sections();
 		}
 
+		wsh_in_call = 1;
 		ret = f(arg[1], arg[2], arg[3], arg[4], arg[5], arg[6], arg[7], arg[8]);
+		wsh_in_call = 0;
 
 	}else{
+		wsh_in_call = 0;
 		ret = -1;
 	}
+
+	// The call is over (returned, faulted or timed out): disarm the timeout
+	// BEFORE any post-processing. Post-processing (backtrace, result table,
+	// storerun() in Lua) can take seconds on slow targets; with the alarm
+	// still armed it used to be interrupted, longjmp'd back here, restarted,
+	// and interrupted again -- an endless [SIGALRM] Timeout loop.
+	alarm(0);
+
+	// From here on, any fault is wsh's own (see wsh_in_post).
+	wsh_in_post = 1;
+
 	unsigned int n = 0, j = 0, notascii = 0;
 
 	// Unset trace flag
@@ -3729,20 +3811,10 @@ static int libcall(lua_State * L)
 		//      printf("mapped: %p (len:%u)\n", ret, n);
 		//      hexdump(ret, n);
 
-		// is it a string ?
-		char *ptr = ret;
-		for (j = 0; j < mystrlen(ret); j++) {
-			if (!isascii((ptr[j]))) {
-				notascii = 1;
-				break;
-			}
-		}
+		// is it a string ? (bounded to the msync-verified page)
+		notascii = !ret_is_page_string(ret);
 
-#ifdef HAS_ASAN
-		if ((!notascii)&&(mystrlen(ret) >= 1)) {
-#else
 		if (!notascii) {
-#endif
 			lua_pushstring(L, ret);	// Ascii : push string
 		} else {
 			lua_pushinteger(L, ret);// Push as a number
@@ -3999,14 +4071,10 @@ skipmsync:
 	*/
 	lua_pushstring(L, "retval");		/* push key */
 	if (n) {
-		// is it a string ?
-		char *ptr = ret;
+		// is it a string ? (bounded to the msync-verified page)
 		if ((ret != -1)&&(!msync((long unsigned int)ret &~0xfff,4096,0))){
-			for (j = 0; j < strlen(ret); j++) {
-				if (!isascii((ptr[j]))) {
-					notascii = 1;
-					break;
-				}
+			if (!ret_is_page_string(ret)) {
+				notascii = 1;
 			}
 		}else{
 			notascii = 1;
@@ -4061,7 +4129,7 @@ skipmsync:
 	}
 	lua_pop(L,1);
 
-	alarm(0);
+	wsh_in_post = saved_post;
 
 	return 2;
 }
@@ -5258,12 +5326,20 @@ void bushandler(int signal, siginfo_t * s, void *ptr)
 
 void alarmhandler(int signal, siginfo_t * s, void *u)
 {
+	// Only a call that is actually running can time out. A stale alarm
+	// (outside the call, e.g. during post-processing) is ignored instead of
+	// longjmp'ing back into libcall() and restarting its post-processing.
+	if (!wsh_in_call) {
+		return;
+	}
+	wsh_in_call = 0;
+
 	write(1, BLUE, strlen(BLUE));
 	write(1, "\n[SIGALRM]\tTimeout",18);
 	write(1, NORMAL, strlen(NORMAL));
 	write(1, "\n", 1);
 	errno = ECANCELED;
-	alarm(1);
+	// No re-arm: alarm(1) here kept firing during the (slow) post-processing.
 	longjmp(wsh->longjmp_ptr, 1);
 }
 
@@ -5275,7 +5351,8 @@ void inthandler(int signal, siginfo_t * s, void *u)
 	write(1, "\n", 1);
 	errno = ECANCELED;
 	if(wsh->interrupted++ < 2){
-		alarm(1);
+		wsh_in_call = 0;
+		alarm(0);				// was alarm(1): re-armed the timeout loop
 		longjmp(wsh->longjmp_ptr, 1);		// Soft interrupt
 	}else{
 		alarm(0);
@@ -5981,6 +6058,43 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 			}
 		}
 	}
+
+	/**
+	* Fault inside libcall()'s own post-processing (after the function under
+	* test returned): this is a wsh bug, not behaviour of the function under
+	* test. Report it loudly and do NOT record it as the call's first signal,
+	* fault address or access reason -- that would silently corrupt learned
+	* prototypes. Recover once; a second internal fault in the same libcall()
+	* aborts rather than looping.
+	*/
+	if (wsh_in_post) {
+		char ibuf[160];
+		int ip = 0;
+
+		wsh_in_post = 0;
+		ip += _ha_str(ibuf + ip, (int)sizeof(ibuf) - ip, "\n[WSH INTERNAL FAULT] sig ");
+		ip += _ha_dec(ibuf + ip, (int)sizeof(ibuf) - ip, (unsigned long long)signal);
+		ip += _ha_str(ibuf + ip, (int)sizeof(ibuf) - ip, " addr 0x");
+		ip += _ha_hex(ibuf + ip, (int)sizeof(ibuf) - ip, (unsigned long long)(uintptr_t)s->si_addr);
+		ip += _ha_str(ibuf + ip, (int)sizeof(ibuf) - ip, " pc 0x");
+		ip += _ha_hex(ibuf + ip, (int)sizeof(ibuf) - ip, (unsigned long long)get_fault_pc(u));
+		ip += _ha_str(ibuf + ip, (int)sizeof(ibuf) - ip, " (in libcall post-processing, not attributed to the call)\n");
+		write(STDERR_FILENO, ibuf, ip);
+
+		if (wsh_internal_fault) {
+			write(STDERR_FILENO, "[WSH INTERNAL FAULT] repeated: aborting\n", 40);
+			_Exit(EXIT_FAILURE);
+		}
+		wsh_internal_fault = 1;
+		errno = ENOTRECOVERABLE;
+		longjmp(wsh->longjmp_ptr, 1);
+	}
+
+	// The call under test is over: stop its timeout so a slow fault report
+	// (backtrace on a slow CPU) cannot be cut short by SIGALRM, which would
+	// leave wsh->in_fault set and misroute the next fault.
+	wsh_in_call = 0;
+	alarm(0);
 
 	/**
 	* Re-entrancy guard. If we fault again WHILE already handling a crash
@@ -7621,6 +7735,14 @@ int wsh_init(void)
 	// create context
 	wsh = calloc(1, sizeof(wsh_t));
 
+	// Per-call timeout (seconds) for libcall(): WSH_TIMEOUT overrides the
+	// default of 3, which is too short on slow targets.
+	{
+		char *t = getenv("WSH_TIMEOUT");
+		int tv = t ? atoi(t) : 0;
+		wsh_call_timeout = (tv > 0) ? (unsigned int)tv : 3;
+	}
+
 	// test if we're reading a script from stdin
 	test_stdin();
 
@@ -8214,7 +8336,21 @@ int wsh_getopt(int argc, char **argv)
 
 	wsh->selflib = realpath("/proc/self/exe", 0);
 
-	while ((c = getopt_long(argc, argv, short_opt, long_opt, NULL)) != -1) {
+	/**
+	* "-x" / "--args" ends wsh's own arguments: everything after it belongs to
+	* the script. Locate it first and only let getopt_long() see what comes
+	* before it, so getopt's argv permutation never touches script arguments.
+	*/
+	int argc_opts = argc;
+	int script_args_done = 0;
+	for (i = 1; i < argc; i++) {
+		if ((!strcmp(argv[i], "-x")) || (!strcmp(argv[i], "--args"))) {
+			argc_opts = i;
+			break;
+		}
+	}
+
+	while ((c = getopt_long(argc_opts, argv, short_opt, long_opt, NULL)) != -1) {
 		count++;
 		switch (c) {
 		case -1:	/* no more arguments */
@@ -8260,7 +8396,8 @@ int wsh_getopt(int argc, char **argv)
 			wsh->opt_exec = strdup(optarg);
 			break;
 
-		case 'x':
+		case 'x':	// only reachable when grouped, e.g. "-vx"
+			argc_opts = optind - 1;	// script args start at optind
 			goto nomoreargs;
 			break;
 
@@ -8273,7 +8410,27 @@ int wsh_getopt(int argc, char **argv)
 
 nomoreargs:
 
-	if (count >= argc - 1) {
+	// Export seed to Lua AFTER getopt (declare_internals runs before getopt,
+	// so the initial declare_num values are 0). Done before the "no file
+	// argument" early return so that "wsh -s N" alone also exports it.
+	if (wsh->opt_seed_set) {
+		lua_pushinteger(wsh->L, wsh->opt_seed);
+		lua_setglobal(wsh->L, "wsh_seed");
+		lua_pushinteger(wsh->L, 1);
+		lua_setglobal(wsh->L, "wsh_seed_set");
+	}
+
+	/**
+	* File arguments start at optind -- NOT at (number of options + 1).
+	* Options can take an argument (-e code, -s seed) and short options can
+	* be grouped (-vvv), so counting getopt_long() returns does not locate
+	* argv slots. The old "count + 1" made e.g.
+	*   wsh libc.so.6 -e "code"   and   wsh libc.so.6 -vvv
+	* skip the binary entirely ("Preloading 0 binaries").
+	* GNU getopt_long() has permuted argv[1..argc_opts) so that all
+	* non-option arguments now sit, in order, at argv[optind..argc_opts).
+	*/
+	if ((optind >= argc_opts) && (argc_opts >= argc)) {
 		return 0;	// no file argument
 	}
 
@@ -8281,11 +8438,12 @@ nomoreargs:
 		printf(" -- Parsing command line\n");
 	}
 
-	for (i = count + 1; i < argc; i++) {
+	for (i = optind; i < argc_opts; i++) {
 
 		if (!strncmp(argv[i], "-x", strlen(argv[i]))) {	// Is this an argument stopper ?
 			// Every remaining argument is a script argument
 			add_script_arguments(argc, argv, i + 1);
+			script_args_done = 1;
 			break;
 		} else if (!strncmp(argv[i], "-e", 2) && i + 1 < argc) {
 			// -e "code" after -x: store for post-script execution
@@ -8311,21 +8469,18 @@ nomoreargs:
 			}
 		} else {	// Every remaining argument is a script argument
 			add_script_arguments(argc, argv, i);
+			script_args_done = 1;
 			break;
 		}
 	}
 
+	// Arguments after "-x" belong to the script
+	if ((!script_args_done) && (argc_opts < argc)) {
+		add_script_arguments(argc, argv, argc_opts + 1);
+	}
+
 	// Load user profile
 	load_profile();
-
-	// Export seed to Lua AFTER getopt (declare_internals runs before getopt,
-	// so the initial declare_num values are 0).
-	if (wsh->opt_seed_set) {
-		lua_pushinteger(wsh->L, wsh->opt_seed);
-		lua_setglobal(wsh->L, "wsh_seed");
-		lua_pushinteger(wsh->L, 1);
-		lua_setglobal(wsh->L, "wsh_seed_set");
-	}
 
 	return 0;
 }
