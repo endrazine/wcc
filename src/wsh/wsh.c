@@ -8367,8 +8367,20 @@ int wsh_getopt(int argc, char **argv)
 	* the script. Locate it first and only let getopt_long() see what comes
 	* before it, so getopt's argv permutation never touches script arguments.
 	*/
+	/**
+	* "-x" stops option parsing (as it always did, e.g. "wsh -x script.wsh"):
+	* the arguments after it are still classified -- existing ELF files and ar
+	* archives are preloaded, other existing files are run as scripts, and the
+	* first argument that is not a file starts the script arguments. So any of
+	*   wsh -x script.wsh libc.so.6
+	*   wsh libc.so.6 -x script.wsh
+	*   wsh script.wsh libc.so.6 -x arg1 arg2
+	* work. A SECOND "-x" is an explicit separator: everything after it is a
+	* script argument even if it names an existing file.
+	* getopt_long() only sees what precedes the first "-x", so its argv
+	* permutation never moves script or binary arguments across it.
+	*/
 	int argc_opts = argc;
-	int script_args_done = 0;
 	for (i = 1; i < argc; i++) {
 		if ((!strcmp(argv[i], "-x")) || (!strcmp(argv[i], "--args"))) {
 			argc_opts = i;
@@ -8422,8 +8434,7 @@ int wsh_getopt(int argc, char **argv)
 			wsh->opt_exec = strdup(optarg);
 			break;
 
-		case 'x':	// only reachable when grouped, e.g. "-vx"
-			argc_opts = optind - 1;	// script args start at optind
+		case 'x':	// only reachable when grouped, e.g. "-vx": legacy "stop parsing options"
 			goto nomoreargs;
 			break;
 
@@ -8464,12 +8475,15 @@ nomoreargs:
 		printf(" -- Parsing command line\n");
 	}
 
-	for (i = optind; i < argc_opts; i++) {
+	for (i = optind; i < argc; i++) {
+
+		if (i == argc_opts) {		// the "-x" that ended option parsing:
+			continue;		// keep classifying what follows
+		}
 
 		if (!strncmp(argv[i], "-x", strlen(argv[i]))) {	// Is this an argument stopper ?
 			// Every remaining argument is a script argument
 			add_script_arguments(argc, argv, i + 1);
-			script_args_done = 1;
 			break;
 		} else if (!strncmp(argv[i], "-e", 2) && i + 1 < argc) {
 			// -e "code" after -x: store for post-script execution
@@ -8495,14 +8509,8 @@ nomoreargs:
 			}
 		} else {	// Every remaining argument is a script argument
 			add_script_arguments(argc, argv, i);
-			script_args_done = 1;
 			break;
 		}
-	}
-
-	// Arguments after "-x" belong to the script
-	if ((!script_args_done) && (argc_opts < argc)) {
-		add_script_arguments(argc, argv, argc_opts + 1);
 	}
 
 	// Load user profile
