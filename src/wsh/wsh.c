@@ -478,25 +478,76 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
  * MIPS does not expose the Cause register to userspace.
  * Decode the faulting instruction at PC.
  */
+
+/* Access type of one MIPS32/MIPS64 (pre-R6) instruction word. */
+static inline unsigned int mips_classify_opcode(uint32_t insn)
+{
+	switch ((insn >> 26) & 0x3F) {
+	/* Loads */
+	case 0x20: /* LB   */ case 0x21: /* LH   */ case 0x22: /* LWL  */
+	case 0x23: /* LW   */ case 0x24: /* LBU  */ case 0x25: /* LHU  */
+	case 0x26: /* LWR  */ case 0x27: /* LWU  */ case 0x30: /* LL   */
+	case 0x31: /* LWC1 */ case 0x32: /* LWC2 */ case 0x34: /* LLD  */
+	case 0x35: /* LDC1 */ case 0x36: /* LDC2 */ case 0x37: /* LD   */
+	case 0x1A: /* LDL  */ case 0x1B: /* LDR  */
+		return FAULT_READ;
+	/* Stores (SC/SCD read-modify-write: classified as write) */
+	case 0x28: /* SB   */ case 0x29: /* SH   */ case 0x2A: /* SWL  */
+	case 0x2B: /* SW   */ case 0x2C: /* SDL  */ case 0x2D: /* SDR  */
+	case 0x2E: /* SWR  */ case 0x38: /* SC   */ case 0x39: /* SWC1 */
+	case 0x3A: /* SWC2 */ case 0x3C: /* SCD  */ case 0x3D: /* SDC1 */
+	case 0x3E: /* SDC2 */ case 0x3F: /* SD   */
+		return FAULT_WRITE;
+	/* COP1X: indexed FP loads/stores (MIPS32r2 / MIPS64) */
+	case 0x13:
+		switch (insn & 0x3F) {
+		case 0x00: /* LWXC1 */ case 0x01: /* LDXC1 */ case 0x05: /* LUXC1 */
+			return FAULT_READ;
+		case 0x08: /* SWXC1 */ case 0x09: /* SDXC1 */ case 0x0D: /* SUXC1 */
+			return FAULT_WRITE;
+		}
+		break;
+	}
+	return FAULT_UNKNOWN;
+}
+
+/* Is this a branch/jump, i.e. followed by a delay slot? */
+static inline int mips_is_branch(uint32_t insn)
+{
+	switch ((insn >> 26) & 0x3F) {
+	case 0x00:	/* SPECIAL: JR, JALR (and .HB variants) */
+		return ((insn & 0x3F) == 0x08) || ((insn & 0x3F) == 0x09);
+	case 0x01:	/* REGIMM: BLTZ, BGEZ, BLTZAL, BGEZAL (+ likely) */
+	case 0x02:	/* J    */ case 0x03:	/* JAL  */
+	case 0x04:	/* BEQ  */ case 0x05:	/* BNE  */
+	case 0x06:	/* BLEZ */ case 0x07:	/* BGTZ */
+	case 0x14:	/* BEQL */ case 0x15:	/* BNEL */
+	case 0x16:	/* BLEZL*/ case 0x17:	/* BGTZL*/
+	case 0x1D:	/* JALX */
+		return 1;
+	case 0x11:	/* COP1: BC1F/BC1T(L) */
+	case 0x12:	/* COP2: BC2F/BC2T(L) */
+		return ((insn >> 21) & 0x1F) == 0x08;
+	}
+	return 0;
+}
+
 static inline unsigned int mips_classify_insn(uintptr_t pc)
 {
 	uint32_t insn = *(const volatile uint32_t *)pc;
-	uint8_t opcode = (insn >> 26) & 0x3F;
+	unsigned int f = mips_classify_opcode(insn);
 
-	switch (opcode) {
-	/* Loads */
-	case 0x20: case 0x21: case 0x23: case 0x24:
-	case 0x25: case 0x26: case 0x27: case 0x37:
-	case 0x1A: case 0x36: case 0x31: case 0x35:
-	case 0x32: case 0x33: case 0x3A:
-		return FAULT_READ;
-	/* Stores */
-	case 0x28: case 0x29: case 0x2B: case 0x2A:
-	case 0x2E: case 0x3F: case 0x39: case 0x3D:
-	case 0x3E:
-		return FAULT_WRITE;
+	/*
+	* Fault in a branch delay slot: the kernel reports the BRANCH as the
+	* faulting PC (EPC with Cause.BD set; Cause is not visible to userspace),
+	* and the access that faulted is the next instruction. Optimized MIPS
+	* string/memory routines put loads in delay slots all the time, so
+	* without this they classified as FAULT_UNKNOWN and were never learned.
+	*/
+	if ((f == FAULT_UNKNOWN) && mips_is_branch(insn)) {
+		f = mips_classify_opcode(*(const volatile uint32_t *)(pc + 4));
 	}
-	return FAULT_UNKNOWN;
+	return f;
 }
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
