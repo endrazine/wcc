@@ -666,21 +666,12 @@ static inline unsigned int s390_e7(unsigned char xop)
 	return FAULT_UNKNOWN;
 }
 
-static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+static inline unsigned int s390_classify_insn(ucontext_t *u, siginfo_t *s,
+					      unsigned long iaddr,
+					      unsigned long fa, int depth)
 {
-	unsigned long pc = (unsigned long)u->uc_mcontext.psw.addr;
-	unsigned long fa = (unsigned long)s->si_addr;
-	const volatile unsigned char *ip = (const volatile unsigned char *)pc;
-	unsigned char op;
-	(void)signal;
-
-	/* Instruction-fetch fault: the PSW itself is unmapped. Decide here and,
-	 * crucially, do NOT dereference ip (that would re-fault in the handler). */
-	if (fa == pc) {
-		return FAULT_EXEC;
-	}
-
-	op = ip[0];
+	const volatile unsigned char *ip = (const volatile unsigned char *)iaddr;
+	unsigned char op = ip[0];
 
 	switch (op) {
 	/* ---- RX loads / memory-reading arithmetic (opcode = first byte) ---- */
@@ -691,7 +682,6 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 	case 0x4B: /* SH  */ case 0x5F: /* SL  */ case 0x54: /* N   */
 	case 0x56: /* O   */ case 0x57: /* X   */ case 0x5C: /* M   */
 	case 0x4C: /* MH  */ case 0x5D: /* D   */ case 0x71: /* MS  */
-	case 0x44: /* EX  */
 		return FAULT_READ;
 	/* ---- RX stores ---- */
 	case 0x50: /* ST  */ case 0x40: /* STH */ case 0x42: /* STC */
@@ -730,14 +720,69 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 	case 0xEB: return s390_eb(ip[5]);	/* RSY */
 	case 0xE7: return s390_e7(ip[5]);	/* vector */
 
-	/* ---- RR char long ops: operands in register pairs, ambiguous ---- */
-	case 0x0F: /* CLCL (read) */
+	/* ---- EX / EXRL: the storage access is the SUBJECT instruction, and the
+	 * PSW points at the EX/EXRL, NOT the subject. glibc str*/mem* reach their
+	 * variable-length MVC/CLC through EXRL, so this is a very common path.
+	 * Resolve the subject's address and classify it (one level deep only). ---- */
+	case 0x44: /* EX (RX): subject at D2(X2,B2) */
+		if (depth) { return FAULT_UNKNOWN; }
+		{
+			unsigned int x2 = ip[1] & 0x0f;
+			unsigned int b2 = ip[2] >> 4;
+			long d2 = (long)(((ip[2] & 0x0f) << 8) | ip[3]);
+			return s390_classify_insn(u, s, s390_ea(u, b2, x2, d2), fa, 1);
+		}
+	case 0xC6: /* RIL: EXRL when subop 0; else relative-long read of a literal */
+		if ((ip[1] & 0x0f) == 0x00) {
+			long ri2;
+			if (depth) { return FAULT_UNKNOWN; }
+			ri2 = (long)(int)(((unsigned int)ip[2] << 24) |
+					  ((unsigned int)ip[3] << 16) |
+					  ((unsigned int)ip[4] << 8)  | (unsigned int)ip[5]);
+			return s390_classify_insn(u, s, iaddr + 2 * ri2, fa, 1);
+		}
+		return FAULT_READ;	/* CGRL/CHRL/CLGRL/... read a PC-relative literal */
+
+	/* ---- RIL-b relative-long load/store (LGRL/LRL/... read; STGRL/STRL write) ---- */
+	case 0xC4: {
+		unsigned int sub = ip[1] & 0x0f;
+		return (sub == 0x0B || sub == 0x0F) ? FAULT_WRITE : FAULT_READ;
+	}
+
+	/* ---- long move: operand addresses live in register pairs, so si_addr
+	 * decides which side faulted (dest in R1, source in R2/R3) ---- */
+	case 0x0E: /* MVCL  (RR): dest=gregs[R1], src=gregs[R2] */
+	case 0xA8: /* MVCLE (RS): dest=gregs[R1], src=gregs[R3] */
+	{
+		unsigned int rd = ip[1] >> 4;
+		unsigned int rs = ip[1] & 0x0f;
+		unsigned long dst = (unsigned long)u->uc_mcontext.gregs[rd];
+		unsigned long src = (unsigned long)u->uc_mcontext.gregs[rs];
+		if ((fa & ~0xfffUL) == (src & ~0xfffUL)) { return FAULT_READ; }
+		if ((fa & ~0xfffUL) == (dst & ~0xfffUL)) { return FAULT_WRITE; }
+		return FAULT_WRITE;	/* default to the destination side */
+	}
+	case 0x0F: /* CLCL  (RR) */
+	case 0xA9: /* CLCLE (RS) */
 		return FAULT_READ;
 	}
 
 	/* Unrecognised (incl. a suppressing protection fault whose PSW advanced):
 	 * honest UNKNOWN rather than a wrong READ/WRITE learn. */
 	return FAULT_UNKNOWN;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	unsigned long pc = (unsigned long)u->uc_mcontext.psw.addr;
+	unsigned long fa = (unsigned long)s->si_addr;
+	(void)signal;
+
+	/* Instruction-fetch fault: the PSW itself is unmapped -- decide here and
+	 * do NOT dereference the PSW (that would re-fault inside the handler). */
+	if (fa == pc) { return FAULT_EXEC; }
+
+	return s390_classify_insn(u, s, pc, fa, 0);
 }
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
