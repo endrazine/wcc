@@ -7980,9 +7980,10 @@ int run_script(char *name)
 
 	memset(myerror, 0x00, 200);
 	err = 0;
-	if ((err = luaL_loadfile(wsh->L, name) != 0)) {	/* Load but don't run the Lua script */
+	if ((err = luaL_loadfile(wsh->L, name)) != 0) {	/* Load but don't run the Lua script */
 		snprintf(myerror, 199, "error %d : %s", err, lua_strerror(err));
-		printf(stderr, "luaL_loadfile() failed for script %s (%s)\n", name, errno ? strerror(errno) : myerror);	/* Error out if file can't be read */
+		fprintf(stderr, "luaL_loadfile() failed for script %s (%s)\n", name, lua_tostring(wsh->L, -1) ? lua_tostring(wsh->L, -1) : myerror);	/* Error out if file can't be read */
+		lua_pop(wsh->L, 1);	// pop error message
 		return -1;
 	}
 	if (wsh->opt_verbose) {

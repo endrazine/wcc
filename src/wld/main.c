@@ -101,7 +101,7 @@ int usage(char *name)
 
 int main(int argc, char **argv)
 {
-	char c = 0;
+	int c = 0;
 	int option_index = 0;
 	char *target = 0;
 	int libify_flag = 0;
