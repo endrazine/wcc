@@ -721,9 +721,10 @@ static inline unsigned int s390_classify_insn(ucontext_t *u, siginfo_t *s,
 	case 0xE7: return s390_e7(ip[5]);	/* vector */
 
 	/* ---- EX / EXRL: the storage access is the SUBJECT instruction, and the
-	 * PSW points at the EX/EXRL, NOT the subject. glibc str*/mem* reach their
-	 * variable-length MVC/CLC through EXRL, so this is a very common path.
-	 * Resolve the subject's address and classify it (one level deep only). ---- */
+	 * PSW points at the EX or EXRL, NOT the subject. glibc string and memory
+	 * routines reach their variable-length MVC/CLC through EXRL, so this is a
+	 * very common path. Resolve the subject address and classify it (one level
+	 * deep only). ---- */
 	case 0x44: /* EX (RX): subject at D2(X2,B2) */
 		if (depth) { return FAULT_UNKNOWN; }
 		{
