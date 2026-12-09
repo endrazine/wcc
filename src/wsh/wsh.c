@@ -46,6 +46,7 @@
 #include <asm/prctl.h>
 #endif
 #include <dirent.h>
+#include <limits.h>
 #include <linux/capability.h>
 
 #ifndef ARCH_GET_FS
@@ -7803,6 +7804,89 @@ int enable_core(lua_State * L)
 	return 0;
 }
 
+/**
+* Location of wsh's Lua scripts (json.lua, INDEX, ...).
+* Precedence: -S/--scripts <dir>, then $WSH_SCRIPTS, then WSH_SCRIPTS_DIR
+* (compile time, default /usr/share/wcc/scripts). Lets wsh run from a
+* build tree or a home directory, without root and without "make install".
+*/
+#ifndef WSH_SCRIPTS_DIR
+#define WSH_SCRIPTS_DIR "/usr/share/wcc/scripts"
+#endif
+
+static char *wsh_scripts_opt = NULL;	/* set by -S/--scripts */
+
+static const char *wsh_scripts_dir(void)
+{
+	char *e = NULL;
+
+	if (wsh_scripts_opt) {
+		return wsh_scripts_opt;
+	}
+	e = getenv("WSH_SCRIPTS");
+	if (e && *e) {
+		return e;
+	}
+	return WSH_SCRIPTS_DIR;
+}
+
+static void wsh_script_path(char *buf, size_t len, const char *name)
+{
+	snprintf(buf, len, "%s/%s", wsh_scripts_dir(), name);
+}
+
+/**
+* Expose the scripts directory to Lua: global wsh_scripts_dir, and
+* "<dir>/?.lua" prepended to package.path so require() finds the scripts.
+*/
+static void wsh_export_scripts_dir(void)
+{
+	lua_State *L = wsh->L;
+	const char *old = NULL;
+
+	lua_pushstring(L, wsh_scripts_dir());
+	lua_setglobal(L, "wsh_scripts_dir");
+
+	lua_getglobal(L, "package");
+	if (lua_istable(L, -1)) {
+		lua_getfield(L, -1, "path");
+		old = lua_tostring(L, -1);
+		lua_pushfstring(L, "%s/?.lua;%s", wsh_scripts_dir(), old ? old : "");
+		lua_setfield(L, -3, "path");
+		lua_pop(L, 1);	// old path
+	}
+	lua_pop(L, 1);	// package
+}
+
+/**
+* Load json.lua from the scripts directory into the global "json".
+* Called from wsh_getopt() once -S has been parsed.
+*/
+static void wsh_load_json(void)
+{
+	char path[PATH_MAX];
+	int status = 0;
+
+	wsh_script_path(path, sizeof(path), "json.lua");
+
+	status = luaL_loadfile(wsh->L, path);
+	if (status == LUA_OK) {
+		status = lua_pcall(wsh->L, 0, 1, 0);
+	}
+	if (status != LUA_OK) {
+		fprintf(stderr, "Warning: Could not load JSON library: %s\n", lua_tostring(wsh->L, -1));
+		lua_pop(wsh->L, 1);  // Remove error message
+		fprintf(stderr, "JSON-defined structures will not be readily available.\n");
+		fprintf(stderr, "To enable: ensure %s exists and is readable (see -S/--scripts and WSH_SCRIPTS)\n", path);
+		return;
+	}
+	lua_setglobal(wsh->L, "json");
+
+	if (wsh->opt_verbose) {
+		printf("JSON library loaded - struct2c() available!\n");
+	}
+}
+
 int wsh_init(void)
 {
 	int status = 0;
@@ -7855,20 +7939,9 @@ int wsh_init(void)
 	// Initialize struct2c()
 	init_struct2c(wsh->L);
 
-	// Load json.lua by default
-	status = luaL_dostring(wsh->L, "json = dofile('/usr/share/wcc/scripts/json.lua')");
-	if (status != LUA_OK) {
-		fprintf(stderr, "Warning: Could not load JSON library: %s\n", lua_tostring(wsh->L, -1));
-		lua_pop(wsh->L, 1);  // Remove error message
-		fprintf(stderr, "JSON-defined structures will not be readily available.\n");
-		fprintf(stderr, "To enable: ensure /usr/share/wcc/scripts/json.lua exists and is readable\n");
-	} else {
-		if (wsh->opt_verbose) {
-			printf("JSON library loaded - struct2c() available!\n");
-		}
-	}
+	// json.lua is loaded by wsh_getopt(), once -S/--scripts is known.
 
-	return 0;
+	return status;
 }
 
 static char *lua_strerror(int err)
@@ -7979,10 +8052,14 @@ unsigned int read_archive_sig(char *fname, struct stat *sb)
 */
 int exec_default_scripts(void)
 {
+	char index[PATH_MAX];
 	int err = 0;
 
-	if ((err =luaL_loadfile(wsh->L, DEFAULT_SCRIPT_INDEX)) != 0) {
-		printf("ERROR: %s in script %s (%s)\n", lua_strerror(err), DEFAULT_SCRIPT_INDEX, lua_tostring(wsh->L, -1));
+	wsh_script_path(index, sizeof(index), "INDEX");
+
+	if ((err =luaL_loadfile(wsh->L, index)) != 0) {
+		printf("ERROR: %s in script %s (%s)\n", lua_strerror(err), index, lua_tostring(wsh->L, -1));
+		printf("Hint: point -S/--scripts or WSH_SCRIPTS at wsh's scripts directory\n");
 		fatal_error(wsh->L, "luaL_loadfile() failed");
 	}
 	if(lua_pcall(wsh->L, 0, 0, 0)){
@@ -8390,10 +8467,11 @@ int wsh_loadlibs(void)
 */
 int wsh_getopt(int argc, char **argv)
 {
-	const char *short_opt = "hqvVxgups:e:";
+	const char *short_opt = "hqvVxgups:e:S:";
 	int count = 0;
 	struct stat sb;
 	int c = 0, i = 0;
+	int show_version = 0;
 
 	struct option long_opt[] = {
 		{"help", no_argument, NULL, 'h'},
@@ -8406,6 +8484,7 @@ int wsh_getopt(int argc, char **argv)
 		{"pagination", no_argument, NULL, 'p'},
 		{"seed", required_argument, NULL, 's'},
 		{"exec", required_argument, NULL, 'e'},
+		{"scripts", required_argument, NULL, 'S'},
 		{NULL, 0, NULL, 0}
 	};
 
@@ -8467,9 +8546,20 @@ int wsh_getopt(int argc, char **argv)
 			wsh->opt_verbose = 1;
 			break;
 
-		case 'V':
-			wsh_print_version();
-			_Exit(EXIT_SUCCESS);
+		case 'V':	// deferred until -S is parsed, so -V shows the scripts dir in use
+			show_version = 1;
+			break;
+
+		case 'S':
+			if (stat(optarg, &sb) || !S_ISDIR(sb.st_mode)) {
+				fprintf(stderr, "%s: -S/--scripts: %s is not a directory\n", argv[0], optarg);
+				_Exit(EXIT_FAILURE);
+			}
+			free(wsh_scripts_opt);
+			wsh_scripts_opt = realpath(optarg, NULL);
+			if (!wsh_scripts_opt) {
+				wsh_scripts_opt = strdup(optarg);
+			}
 			break;
 
 		case 'u':
@@ -8497,6 +8587,16 @@ int wsh_getopt(int argc, char **argv)
 	};
 
 nomoreargs:
+
+	if (show_version) {
+		wsh_print_version();
+		_Exit(EXIT_SUCCESS);
+	}
+
+	// Scripts directory is now final: expose it to Lua and load json.lua.
+	// Done before the "no file argument" early return below.
+	wsh_export_scripts_dir();
+	wsh_load_json();
 
 	// Export seed to Lua AFTER getopt (declare_internals runs before getopt,
 	// so the initial declare_num values are 0). Done before the "no file
@@ -8576,6 +8676,7 @@ nomoreargs:
 int wsh_print_version(void)
 {
 	printf("%s version:%s\n", WNAME, WVERSION);
+	printf("scripts: %s\n", wsh_scripts_dir());
 	return 0;
 }
 
@@ -8584,7 +8685,7 @@ int wsh_print_version(void)
 */
 int wsh_usage(char *name)
 {
-	printf("Usage: %s [script] [-h|-q|-v|-V|-g|-s seed|-e code] [binary1] [binary2] ... [-x [script_arg1] [script_arg2] ...]\n", name);
+	printf("Usage: %s [script] [-h|-q|-v|-V|-g|-s seed|-e code|-S dir] [binary1] [binary2] ... [-x [script_arg1] [script_arg2] ...]\n", name);
 	printf("\n");
 	printf("Options:\n\n");
 	printf("    -x, --args                Optional script argument separator\n");
@@ -8595,6 +8696,7 @@ int wsh_usage(char *name)
 	printf("    -s, --seed <N>            PRNG seed for deterministic fuzzing\n");
 	printf("    -e, --exec \"code\"          Evaluate Lua code after scripts, then exit\n");
 	printf("    -u, --userland-load       Force use userland loader\n");
+	printf("    -S, --scripts <dir>       Lua scripts directory (default: $WSH_SCRIPTS, else %s)\n", WSH_SCRIPTS_DIR);
 	printf("    -V, --version             Display version and build, then exit\n");
 	printf("\n");
 	printf("Script:\n\n");
