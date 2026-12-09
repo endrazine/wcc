@@ -566,6 +566,185 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return (uintptr_t)u->uc_mcontext.pc;
 }
 
+#elif defined(__s390x__) || defined(__s390__)
+
+/*
+ * s390 / z/Architecture.
+ *
+ * The hardware produces a translation-exception identification (TEID) that
+ * encodes the access type, but the kernel consumes it and does NOT mirror it
+ * into the userspace sigcontext. So, exactly as on RISC-V and MIPS, we classify
+ * by decoding the faulting instruction. The faulting instruction address is the
+ * PSW address (uc_mcontext.psw.addr); the GPRs are uc_mcontext.gregs[0..15]; and
+ * s->si_addr carries the faulting DATA address, which lets us tell apart the two
+ * storage operands of the SS-format instructions (MVC/NC/OC/XC/TR/...).
+ *
+ * Caveat on PSW position: region/segment/page-translation exceptions are
+ * NULLIFYING, so the PSW points AT the faulting instruction -- this covers every
+ * fault wsh provokes (an unmapped pointer -> SEGV_MAPERR, and the PROT_NONE
+ * globals tracer), so decode-at-PC is correct for them. A true protection
+ * exception (write to a mapped read-only page) is SUPPRESSING: the PSW points
+ * PAST the instruction and the instruction-length code needed to back up is not
+ * exported to userspace. We therefore return FAULT_UNKNOWN rather than guess
+ * when the byte at the PSW is not a recognised storage access.
+ *
+ * Instruction length is in the top two bits of the first opcode byte
+ * (00b->2, 01b/10b->4, 11b->6 bytes); only needed for SS operand decode here.
+ *
+ * NB: field names (psw.addr, gregs[]) are the glibc/kernel _sigregs layout,
+ * which is also what musl mirrors on s390x.
+ */
+
+/* Effective address of a D(X,B) / D(B) operand. GPR0 as base or index means
+ * "no register" (contributes 0), per the architecture. */
+static inline unsigned long s390_ea(ucontext_t *u, unsigned int b,
+				    unsigned int x, long disp)
+{
+	unsigned long a = (unsigned long)disp;
+	if (b) { a += (unsigned long)u->uc_mcontext.gregs[b]; }
+	if (x) { a += (unsigned long)u->uc_mcontext.gregs[x]; }
+	return a;
+}
+
+/* RXY-a/b (0xE3...): extended opcode in byte 6. Common subset; unknown->UNKNOWN. */
+static inline unsigned int s390_e3(unsigned char xop)
+{
+	switch (xop) {
+	/* loads and memory-reading arithmetic/compare */
+	case 0x02: /* LTG  */ case 0x04: /* LG   */ case 0x08: /* AG   */
+	case 0x09: /* SG   */ case 0x0A: /* ALG  */ case 0x0B: /* SLG  */
+	case 0x0C: /* MSG  */ case 0x0F: /* LRVG */ case 0x12: /* LT   */
+	case 0x14: /* LGF  */ case 0x16: /* LLGF */ case 0x17: /* LLGT */
+	case 0x18: /* AGF  */ case 0x1C: /* MSGF */ case 0x1E: /* LRV  */
+	case 0x20: /* CG   */ case 0x21: /* CLG  */ case 0x30: /* CGF  */
+	case 0x31: /* CLGF */ case 0x54: /* NY   */ case 0x55: /* CLY  */
+	case 0x56: /* OY   */ case 0x57: /* XY   */ case 0x58: /* LY   */
+	case 0x59: /* CY   */ case 0x5A: /* AY   */ case 0x5B: /* SY   */
+	case 0x5E: /* ALY  */ case 0x5F: /* SLY  */ case 0x64: /* LEY  */
+	case 0x65: /* LDY  */ case 0x76: /* LB   */ case 0x90: /* LLGC */
+	case 0x91: /* LLGH */ case 0x94: /* LLC  */ case 0x95: /* LLH  */
+		return FAULT_READ;
+	/* stores */
+	case 0x24: /* STG  */ case 0x2F: /* STRVG*/ case 0x3E: /* STRV */
+	case 0x50: /* STY  */ case 0x66: /* STEY */ case 0x67: /* STDY */
+	case 0x70: /* STHY */ case 0x72: /* STCY */
+		return FAULT_WRITE;
+	}
+	return FAULT_UNKNOWN;
+}
+
+/* RSY (0xEB...): extended opcode in byte 6. Atomic load-and-op and CS are
+ * read-modify-write and reported as WRITE. */
+static inline unsigned int s390_eb(unsigned char xop)
+{
+	switch (xop) {
+	case 0x04: /* LMG  */
+		return FAULT_READ;
+	case 0x24: /* STMG */ case 0x30: /* CSG  */ case 0x3E: /* CDSG */
+	case 0xF4: /* LAN  */ case 0xF6: /* LAO  */ case 0xF7: /* LAX  */
+	case 0xF8: /* LAA  */ case 0xFA: /* LAAL */
+		return FAULT_WRITE;
+	}
+	return FAULT_UNKNOWN;
+}
+
+/* Vector (0xE7...): extended opcode in byte 6. Modern glibc memcpy/memset/
+ * strlen on z13+ are vectorised, so these matter for fuzzing libc. */
+static inline unsigned int s390_e7(unsigned char xop)
+{
+	switch (xop) {
+	case 0x00: /* VLEB  */ case 0x01: /* VLEH  */ case 0x02: /* VLEG  */
+	case 0x03: /* VLEF  */ case 0x04: /* VLLEZ */ case 0x05: /* VLREP */
+	case 0x06: /* VL    */ case 0x07: /* VLBB  */ case 0x36: /* VLM   */
+	case 0x37: /* VLL   */
+		return FAULT_READ;
+	case 0x08: /* VSTEB */ case 0x09: /* VSTEH */ case 0x0A: /* VSTEG */
+	case 0x0B: /* VSTEF */ case 0x0E: /* VST   */ case 0x3E: /* VSTM  */
+	case 0x3F: /* VSTL  */
+		return FAULT_WRITE;
+	}
+	return FAULT_UNKNOWN;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	unsigned long pc = (unsigned long)u->uc_mcontext.psw.addr;
+	unsigned long fa = (unsigned long)s->si_addr;
+	const volatile unsigned char *ip = (const volatile unsigned char *)pc;
+	unsigned char op;
+	(void)signal;
+
+	/* Instruction-fetch fault: the PSW itself is unmapped. Decide here and,
+	 * crucially, do NOT dereference ip (that would re-fault in the handler). */
+	if (fa == pc) {
+		return FAULT_EXEC;
+	}
+
+	op = ip[0];
+
+	switch (op) {
+	/* ---- RX loads / memory-reading arithmetic (opcode = first byte) ---- */
+	case 0x58: /* L   */ case 0x48: /* LH  */ case 0x43: /* IC  */
+	case 0x68: /* LD  */ case 0x78: /* LE  */ case 0x59: /* C   */
+	case 0x49: /* CH  */ case 0x55: /* CL  */ case 0x5A: /* A   */
+	case 0x4A: /* AH  */ case 0x5E: /* AL  */ case 0x5B: /* S   */
+	case 0x4B: /* SH  */ case 0x5F: /* SL  */ case 0x54: /* N   */
+	case 0x56: /* O   */ case 0x57: /* X   */ case 0x5C: /* M   */
+	case 0x4C: /* MH  */ case 0x5D: /* D   */ case 0x71: /* MS  */
+	case 0x44: /* EX  */
+		return FAULT_READ;
+	/* ---- RX stores ---- */
+	case 0x50: /* ST  */ case 0x40: /* STH */ case 0x42: /* STC */
+	case 0x60: /* STD */ case 0x70: /* STE */
+		return FAULT_WRITE;
+
+	/* ---- RS ---- */
+	case 0x98: /* LM   */ case 0xBF: /* ICM  */ case 0xBB: /* CDS (read side) */
+		return FAULT_READ;
+	case 0x90: /* STM  */ case 0xBE: /* STCM */ case 0xBA: /* CS (RMW) */
+		return FAULT_WRITE;
+
+	/* ---- SI ---- */
+	case 0x91: /* TM  */ case 0x95: /* CLI */
+		return FAULT_READ;
+	case 0x92: /* MVI */ case 0x94: /* NI  */ case 0x96: /* OI */
+	case 0x97: /* XI  */ case 0x93: /* TS (RMW) */
+		return FAULT_WRITE;
+
+	/* ---- SS: two storage operands; si_addr picks which one faulted ---- */
+	case 0xD1: /* MVN */ case 0xD2: /* MVC */ case 0xD3: /* MVZ */
+	case 0xD4: /* NC  */ case 0xD6: /* OC  */ case 0xD7: /* XC  */
+	case 0xDC: /* TR  */ case 0xDE: /* ED  */ case 0xDF: /* EDMK*/ {
+		/* operand-1 (destination) = D1(B1): B1 = high nibble of byte 2 */
+		unsigned int b1 = ip[2] >> 4;
+		long d1 = (long)(((ip[2] & 0x0f) << 8) | ip[3]);
+		unsigned long a1 = s390_ea(u, b1, 0, d1);
+		/* fault on the destination page -> write; otherwise the source read */
+		return ((fa & ~0xfffUL) == (a1 & ~0xfffUL)) ? FAULT_WRITE : FAULT_READ;
+	}
+	case 0xD5: /* CLC */ case 0xDD: /* TRT (both operands read) */
+		return FAULT_READ;
+
+	/* ---- 6-byte formats with extended opcode in byte 6 ---- */
+	case 0xE3: return s390_e3(ip[5]);	/* RXY */
+	case 0xEB: return s390_eb(ip[5]);	/* RSY */
+	case 0xE7: return s390_e7(ip[5]);	/* vector */
+
+	/* ---- RR char long ops: operands in register pairs, ambiguous ---- */
+	case 0x0F: /* CLCL (read) */
+		return FAULT_READ;
+	}
+
+	/* Unrecognised (incl. a suppressing protection fault whose PSW advanced):
+	 * honest UNKNOWN rather than a wrong READ/WRITE learn. */
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.psw.addr;
+}
+
 #else
 /* Generic fallback */
 
