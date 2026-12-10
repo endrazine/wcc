@@ -598,6 +598,7 @@ int userland_load_binary(char *fname)
 
 	switch (map[EI_CLASS]) {
 	case ELFCLASS64:
+		;
 		char *raw = calloc(1, sb.st_size+MIN_MAP_SIZE);
 		if(!raw){
 			printf("!! ERROR: couldn't calloc() %s : %s\n", fname, strerror(errno));
