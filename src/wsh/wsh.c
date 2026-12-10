@@ -667,14 +667,15 @@ static inline unsigned int s390_e7(unsigned char xop)
 }
 
 static inline unsigned int s390_classify_insn(ucontext_t *u, siginfo_t *s,
-					      unsigned long iaddr,
-					      unsigned long fa, int depth)
+					      unsigned long iaddr, unsigned long fa,
+					      int depth, unsigned long *ea)
 {
 	const volatile unsigned char *ip = (const volatile unsigned char *)iaddr;
 	unsigned char op = ip[0];
 
 	switch (op) {
-	/* ---- RX loads / memory-reading arithmetic (opcode = first byte) ---- */
+	/* ---- RX (4-byte) loads / reading arithmetic: storage operand D2(X2,B2),
+	 * 12-bit displacement -> byte-precise effective address ---- */
 	case 0x58: /* L   */ case 0x48: /* LH  */ case 0x43: /* IC  */
 	case 0x68: /* LD  */ case 0x78: /* LE  */ case 0x59: /* C   */
 	case 0x49: /* CH  */ case 0x55: /* CL  */ case 0x5A: /* A   */
@@ -682,56 +683,89 @@ static inline unsigned int s390_classify_insn(ucontext_t *u, siginfo_t *s,
 	case 0x4B: /* SH  */ case 0x5F: /* SL  */ case 0x54: /* N   */
 	case 0x56: /* O   */ case 0x57: /* X   */ case 0x5C: /* M   */
 	case 0x4C: /* MH  */ case 0x5D: /* D   */ case 0x71: /* MS  */
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, ip[1] & 0x0f,
+					(long)(((ip[2] & 0x0f) << 8) | ip[3])); }
 		return FAULT_READ;
 	/* ---- RX stores ---- */
 	case 0x50: /* ST  */ case 0x40: /* STH */ case 0x42: /* STC */
 	case 0x60: /* STD */ case 0x70: /* STE */
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, ip[1] & 0x0f,
+					(long)(((ip[2] & 0x0f) << 8) | ip[3])); }
 		return FAULT_WRITE;
 
-	/* ---- RS ---- */
+	/* ---- RS / SI: base+displacement, no index (B at byte-2 high nibble) ---- */
 	case 0x98: /* LM   */ case 0xBF: /* ICM  */ case 0xBB: /* CDS (read side) */
+	case 0x91: /* TM   */ case 0x95: /* CLI  */
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, 0,
+					(long)(((ip[2] & 0x0f) << 8) | ip[3])); }
 		return FAULT_READ;
 	case 0x90: /* STM  */ case 0xBE: /* STCM */ case 0xBA: /* CS (RMW) */
+	case 0x92: /* MVI  */ case 0x94: /* NI   */ case 0x96: /* OI   */
+	case 0x97: /* XI   */ case 0x93: /* TS (RMW) */
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, 0,
+					(long)(((ip[2] & 0x0f) << 8) | ip[3])); }
 		return FAULT_WRITE;
 
-	/* ---- SI ---- */
-	case 0x91: /* TM  */ case 0x95: /* CLI */
-		return FAULT_READ;
-	case 0x92: /* MVI */ case 0x94: /* NI  */ case 0x96: /* OI */
-	case 0x97: /* XI  */ case 0x93: /* TS (RMW) */
-		return FAULT_WRITE;
-
-	/* ---- SS: two storage operands; si_addr picks which one faulted ---- */
+	/* ---- SS: two storage operands D1(B1),D2(B2); si_addr's page picks the
+	 * side, and that operand's EA is the byte-precise fault address ---- */
 	case 0xD1: /* MVN */ case 0xD2: /* MVC */ case 0xD3: /* MVZ */
 	case 0xD4: /* NC  */ case 0xD6: /* OC  */ case 0xD7: /* XC  */
 	case 0xDC: /* TR  */ case 0xDE: /* ED  */ case 0xDF: /* EDMK*/ {
-		/* operand-1 (destination) = D1(B1): B1 = high nibble of byte 2 */
-		unsigned int b1 = ip[2] >> 4;
-		long d1 = (long)(((ip[2] & 0x0f) << 8) | ip[3]);
-		unsigned long a1 = s390_ea(u, b1, 0, d1);
-		/* fault on the destination page -> write; otherwise the source read */
-		return ((fa & ~0xfffUL) == (a1 & ~0xfffUL)) ? FAULT_WRITE : FAULT_READ;
+		unsigned long a1 = s390_ea(u, ip[2] >> 4, 0,
+					   (long)(((ip[2] & 0x0f) << 8) | ip[3]));
+		unsigned long a2 = s390_ea(u, ip[4] >> 4, 0,
+					   (long)(((ip[4] & 0x0f) << 8) | ip[5]));
+		int isdest = ((fa & ~0xfffUL) == (a1 & ~0xfffUL));
+		if (ea) { *ea = isdest ? a1 : a2; }
+		/* operand 1 is the destination (written); operand 2 the source */
+		return isdest ? FAULT_WRITE : FAULT_READ;
 	}
-	case 0xD5: /* CLC */ case 0xDD: /* TRT (both operands read) */
+	case 0xD5: /* CLC */ case 0xDD: /* TRT (both operands read) */ {
+		unsigned long a1 = s390_ea(u, ip[2] >> 4, 0,
+					   (long)(((ip[2] & 0x0f) << 8) | ip[3]));
+		unsigned long a2 = s390_ea(u, ip[4] >> 4, 0,
+					   (long)(((ip[4] & 0x0f) << 8) | ip[5]));
+		if (ea) { *ea = ((fa & ~0xfffUL) == (a1 & ~0xfffUL)) ? a1 : a2; }
 		return FAULT_READ;
+	}
 
-	/* ---- 6-byte formats with extended opcode in byte 6 ---- */
-	case 0xE3: return s390_e3(ip[5]);	/* RXY */
-	case 0xEB: return s390_eb(ip[5]);	/* RSY */
-	case 0xE7: return s390_e7(ip[5]);	/* vector */
+	/* ---- 6-byte formats with extended opcode in byte 6; compute the operand
+	 * effective address for byte precision (RXY/RSY 20-bit disp, VRX 12-bit) ---- */
+	case 0xE3: {	/* RXY: D(X,B), 20-bit signed displacement */
+		long d = (long)(((long)ip[4] << 12) |
+				(((ip[2] & 0x0f) << 8) | ip[3]));
+		if (d & 0x80000) { d -= 0x100000; }		/* sign-extend bit 19 */
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, ip[1] & 0x0f, d); }
+		return s390_e3(ip[5]);
+	}
+	case 0xEB: {	/* RSY: D(B), 20-bit signed displacement, no index */
+		long d = (long)(((long)ip[4] << 12) |
+				(((ip[2] & 0x0f) << 8) | ip[3]));
+		if (d & 0x80000) { d -= 0x100000; }
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, 0, d); }
+		return s390_eb(ip[5]);
+	}
+	case 0xE7: {	/* vector: VRX has an index; VRS (VLM/VSTM/VLL/VSTL) does not */
+		unsigned char xop = ip[5];
+		unsigned int x2 = (xop == 0x36 || xop == 0x37 ||
+				   xop == 0x3E || xop == 0x3F) ? 0 : (ip[1] & 0x0f);
+		if (ea) { *ea = s390_ea(u, ip[2] >> 4, x2,
+					(long)(((ip[2] & 0x0f) << 8) | ip[3])); }
+		return s390_e7(xop);
+	}
 
 	/* ---- EX / EXRL: the storage access is the SUBJECT instruction, and the
 	 * PSW points at the EX or EXRL, NOT the subject. glibc string and memory
 	 * routines reach their variable-length MVC/CLC through EXRL, so this is a
 	 * very common path. Resolve the subject address and classify it (one level
-	 * deep only). ---- */
+	 * deep only); *ea is filled from the subject operand. ---- */
 	case 0x44: /* EX (RX): subject at D2(X2,B2) */
 		if (depth) { return FAULT_UNKNOWN; }
 		{
 			unsigned int x2 = ip[1] & 0x0f;
 			unsigned int b2 = ip[2] >> 4;
 			long d2 = (long)(((ip[2] & 0x0f) << 8) | ip[3]);
-			return s390_classify_insn(u, s, s390_ea(u, b2, x2, d2), fa, 1);
+			return s390_classify_insn(u, s, s390_ea(u, b2, x2, d2), fa, 1, ea);
 		}
 	case 0xC6: /* RIL: EXRL when subop 0; else relative-long read of a literal */
 		if ((ip[1] & 0x0f) == 0x00) {
@@ -740,32 +774,46 @@ static inline unsigned int s390_classify_insn(ucontext_t *u, siginfo_t *s,
 			ri2 = (long)(int)(((unsigned int)ip[2] << 24) |
 					  ((unsigned int)ip[3] << 16) |
 					  ((unsigned int)ip[4] << 8)  | (unsigned int)ip[5]);
-			return s390_classify_insn(u, s, iaddr + 2 * ri2, fa, 1);
+			return s390_classify_insn(u, s, iaddr + 2 * ri2, fa, 1, ea);
 		}
 		return FAULT_READ;	/* CGRL/CHRL/CLGRL/... read a PC-relative literal */
 
-	/* ---- RIL-b relative-long load/store (LGRL/LRL/... read; STGRL/STRL write) ---- */
+	/* ---- RIL-b relative-long load/store (LGRL/LRL/... read; STGRL/STRL write);
+	 * operand is the PC-relative literal at iaddr + 2*RI2 ---- */
 	case 0xC4: {
 		unsigned int sub = ip[1] & 0x0f;
+		long ri2 = (long)(int)(((unsigned int)ip[2] << 24) |
+				       ((unsigned int)ip[3] << 16) |
+				       ((unsigned int)ip[4] << 8)  | (unsigned int)ip[5]);
+		if (ea) { *ea = iaddr + 2 * ri2; }
 		return (sub == 0x0B || sub == 0x0F) ? FAULT_WRITE : FAULT_READ;
 	}
 
-	/* ---- long move: operand addresses live in register pairs, so si_addr
-	 * decides which side faulted (dest in R1, source in R2/R3) ---- */
+	/* ---- long move: operand addresses live in register pairs that ADVANCE as
+	 * the move runs, so page-equality against their start fails mid-copy.
+	 * Attribute to the nearer register (source and dest sit far apart), whose
+	 * live value is itself the byte-precise fault address. ---- */
 	case 0x0E: /* MVCL  (RR): dest=gregs[R1], src=gregs[R2] */
 	case 0xA8: /* MVCLE (RS): dest=gregs[R1], src=gregs[R3] */
 	{
-		unsigned int rd = ip[1] >> 4;
-		unsigned int rs = ip[1] & 0x0f;
-		unsigned long dst = (unsigned long)u->uc_mcontext.gregs[rd];
-		unsigned long src = (unsigned long)u->uc_mcontext.gregs[rs];
-		if ((fa & ~0xfffUL) == (src & ~0xfffUL)) { return FAULT_READ; }
-		if ((fa & ~0xfffUL) == (dst & ~0xfffUL)) { return FAULT_WRITE; }
-		return FAULT_WRITE;	/* default to the destination side */
+		unsigned long dst = (unsigned long)u->uc_mcontext.gregs[ip[1] >> 4];
+		unsigned long src = (unsigned long)u->uc_mcontext.gregs[ip[1] & 0x0f];
+		unsigned long dd = (fa > dst) ? fa - dst : dst - fa;
+		unsigned long ds = (fa > src) ? fa - src : src - fa;
+		if (ds < dd) { if (ea) { *ea = src; } return FAULT_READ; }
+		if (ea) { *ea = dst; }
+		return FAULT_WRITE;
 	}
-	case 0x0F: /* CLCL  (RR) */
-	case 0xA9: /* CLCLE (RS) */
+	case 0x0F: /* CLCL  (RR): both operands read */
+	case 0xA9: /* CLCLE (RS): both operands read */
+	{
+		unsigned long a1 = (unsigned long)u->uc_mcontext.gregs[ip[1] >> 4];
+		unsigned long a2 = (unsigned long)u->uc_mcontext.gregs[ip[1] & 0x0f];
+		unsigned long d1 = (fa > a1) ? fa - a1 : a1 - fa;
+		unsigned long d2 = (fa > a2) ? fa - a2 : a2 - fa;
+		if (ea) { *ea = (d2 < d1) ? a2 : a1; }
 		return FAULT_READ;
+	}
 	}
 
 	/* Unrecognised (incl. a suppressing protection fault whose PSW advanced):
@@ -783,12 +831,32 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 	 * do NOT dereference the PSW (that would re-fault inside the handler). */
 	if (fa == pc) { return FAULT_EXEC; }
 
-	return s390_classify_insn(u, s, pc, fa, 0);
+	return s390_classify_insn(u, s, pc, fa, 0, NULL);
 }
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
 	return (uintptr_t)u->uc_mcontext.psw.addr;
+}
+
+/*
+ * Byte-precise faulting data address. An s390 translation (unmapped) exception
+ * reports only a PAGE-granular si_addr -- the hardware TEID does not carry the
+ * byte offset within the page. We recover byte precision by decoding the
+ * faulting instruction and evaluating its operand's effective address from the
+ * GPRs. The computed address is trusted only when it lands in the same page the
+ * kernel reported (guard against a mis-decoded operand); otherwise si_addr.
+ */
+static inline uintptr_t s390_fault_addr(siginfo_t *s, ucontext_t *u)
+{
+	unsigned long pc = (unsigned long)u->uc_mcontext.psw.addr;
+	unsigned long fa = (unsigned long)s->si_addr;
+	unsigned long computed = fa;
+
+	if (fa == pc) { return (uintptr_t)fa; }		/* instruction fetch */
+	s390_classify_insn(u, s, pc, fa, 0, &computed);
+	if ((computed & ~0xfffUL) == (fa & ~0xfffUL)) { return (uintptr_t)computed; }
+	return (uintptr_t)fa;
 }
 
 #else
@@ -813,6 +881,21 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 }
 
 #endif /* architecture dispatch for classify_fault / get_fault_pc */
+
+/*
+ * Portable byte-precise faulting data address. si_addr is already byte-exact on
+ * every architecture except s390, where the hardware reports only the page; on
+ * s390 we decode the faulting instruction to recover the exact operand address.
+ */
+static inline uintptr_t get_fault_addr(siginfo_t *s, ucontext_t *u)
+{
+#if defined(__s390x__) || defined(__s390__)
+	return s390_fault_addr(s, u);
+#else
+	(void)u;
+	return (uintptr_t)s->si_addr;
+#endif
+}
 
 #ifndef __GLIBC__
 #include <dlfcn.h>
@@ -6476,7 +6559,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	if (!wsh->totsignals) {	// Save informations relative to first signal
 		wsh->firstsignal = signal;
 		wsh->firstsicode = s->si_code;
-		wsh->faultaddr = s->si_addr;
+		wsh->faultaddr = (void *)get_fault_addr(s, u);
 		wsh->reason = r;
 		if (wsh->errcontext) {
 			memcpy(wsh->errcontext, u, sizeof(ucontext_t));
@@ -6489,7 +6572,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	}			// Save first errno as firsterrno (treated separately)
 
 	if ((wsh->totsignals == 0) || (wsh->opt_verbose)) {
-		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, s->si_addr, sicode);
+		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, (void *)get_fault_addr(s, u), sicode);
 
 		{
 			uintptr_t _pc = get_fault_pc(u);
