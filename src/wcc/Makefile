@@ -22,6 +22,11 @@
 # capstone and libbfd are installed on the system.
 #
 
+# libsframe split out of binutils in 2.40; older binutils (e.g. Debian
+# bullseye 2.35, buster 2.31) have none, and libbfd.a there doesn't need it.
+# Link it only when present.
+SFRAMELIB := $(shell printf 'int main(void){return 0;}' | $(CC) -xc - -l:libsframe.a -o /dev/null 2>/dev/null && echo -l:libsframe.a)
+
 CFLAGS := -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fstack-protector-all -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic  -O0 -ggdb -g3 -lbfd
 #-D_FORTIFY_SOURCE=2 -O2
 
@@ -29,7 +34,7 @@ WCC :=  ./wcc
 FILE := file
 
 all::
-	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a -l:libsframe.a -lz -ldl -liberty -lzstd -lelf -lcapstone
+	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty -lzstd -lelf -lcapstone
 #	$(CC) $(CFLAGS) -m32 -Wl,-rpath /home/jonathan/solution-exp/unlinking/awareness/self/wcc/src/wcc/lib32/  wcc.c -o wcc32 -lelf ./lib32/libbfd-2.24-system.so ./lib32/libcapstone.so.3
 
 	cp wcc ../../bin/  || :
