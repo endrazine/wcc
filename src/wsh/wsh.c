@@ -3366,6 +3366,21 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 		if((faultaddr & ~0xfff) == (arg[i] & ~0xfff)){ argn = i; }
 	}
 
+#if defined(__s390x__)
+	/*
+	* s390x: glibc's large-copy paths can report the fault one page past
+	* the operand's first page. Accept that only if a single argument fits.
+	*/
+	if(!argn){
+		for(i=1; i<=7; i++){
+			if((faultaddr & ~0xfff) == ((arg[i] & ~0xfff) + 0x1000)){
+				if(argn){ argn = 0; break; }	// ambiguous: give up
+				argn = i;
+			}
+		}
+	}
+#endif
+
 	if(!argn){ return 0; }	// Can't match fault address with any argument
 
 	for(i=1; i<=7; i++){
