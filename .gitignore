@@ -39,3 +39,16 @@ src/wcc/wcc.c.take2
 src/wcc/wcc.c.working.c
 src/wldd/tmp/
 trace.txt
+
+# build artifacts
+/src/wcc/wcc
+/src/wld/wld
+/src/wldd/wldd
+/src/tools/wcch
+/src/wsh/wsh
+/src/wsh/wsh-*
+/src/wsh/libwsh.so
+/src/wsh/libwitch.so
+/src/wsh/libwitch.a
+/src/wsh/*.o
+/src/wsh/rust_demangle_stub.c
