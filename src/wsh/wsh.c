@@ -3443,7 +3443,9 @@ int prototypes(lua_State * L)
 
 		// make sure tag type is correct, else discard
 		if(strncmp(l->key.ttype, "TAG", 3)){
-			printf("WARNING: Unknown TAG type: %s\n", l->key.ttype);
+			if(strncmp(l->key.ttype, "SIG", 3)){	// SIG lines are expected: skip silently
+				printf("WARNING: Unknown TAG type: %s\n", l->key.ttype);
+			}
 			free(l);
 			continue;
 		}
