@@ -9003,6 +9003,7 @@ int wsh_print_version(void)
 {
 	printf("%s version:%s\n", WNAME, WVERSION);
 	printf("scripts: %s\n", wsh_scripts_dir());
+	fflush(stdout);	/* -V may be piped; _Exit() after this won't flush stdio */
 	return 0;
 }
 
@@ -9033,6 +9034,7 @@ int wsh_usage(char *name)
 	printf("    Any binary file name before the -x tag gets loaded before running the script.\n");
 	printf("    The last binary loaded is the main binary analyzed.\n");
 	printf("\n");
+	fflush(stdout);	/* -h may be piped; _Exit() after this won't flush stdio */
 	return 0;
 }
 
