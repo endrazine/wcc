@@ -859,27 +859,6 @@ static inline uintptr_t s390_fault_addr(siginfo_t *s, ucontext_t *u)
 	return (uintptr_t)fa;
 }
 
-#else
-/* Generic fallback */
-
-static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
-{
-	(void)u;
-	(void)signal;
-	(void)s;
-	/*
-	 * Best-effort heuristic: without architecture-specific fault info,
-	 * we cannot reliably distinguish read from write.
-	 */
-	return FAULT_UNKNOWN;
-}
-
-static inline uintptr_t get_fault_pc(ucontext_t *u)
-{
-	(void)u;
-	return 0;
-}
-
 #elif defined(__sparc__) && (defined(__arch64__) || defined(__sparcv9__))
 
 /*
@@ -889,15 +868,12 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
  * si_addr is byte-precise on sparc64, so no arch-specific fault-address helper
  * is needed (contrast s390x's page-granular si_addr).
  *
- * Faulting instruction address is the trap PC: uc_mcontext.mc_gregs[MC_PC].
- * SPARC data traps are precise and tpc points AT the load/store (delay slot
- * included), so no MIPS-style delay-slot fixup.
+ * Trap PC = uc_mcontext.mc_gregs[MC_PC]. SPARC data traps are precise and tpc
+ * points AT the load/store (delay slot included), so no MIPS-style fixup.
  *
- * Format-3 memory ops: op == 0b11 (bits 31..30). Within that, the store bit is
- * op3 & 0x04 (op3 = bits 24..19): set => store, clear => load -- holds across
- * integer and FP load/store (ld=0x00..ldx=0x0b, ldf=0x20/lddf=0x23;
- * st=0x04..stx=0x0e, stf=0x24/stdf=0x27). swap(0x0f)/ldstub(0x0d)/cas(0x3c,0x3e)
- * are read-modify-write and fall out as WRITE, which is fine for str/mem code.
+ * Format-3 memory op: op==0b11 (bits 31..30); store bit is op3 & 0x04
+ * (op3 = bits 24..19): set=>store, clear=>load, across integer and FP
+ * load/store. swap/ldstub/cas are RMW and fall out as WRITE (fine for str/mem).
  */
 #ifndef MC_PC
 #define MC_PC 1   /* sparc64 <sys/ucontext.h>: mc_gregs index of %pc */
@@ -917,17 +893,36 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 {
 	uintptr_t pc = (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
 
-	/* Exec fault: faulting data address == instruction pointer */
 	if (s->si_addr == (void *)pc)
 		return FAULT_EXEC;
 
-	/* native-endian fetch on the big-endian CPU */
 	return sparc_classify_opcode(*(const volatile uint32_t *)pc);
 }
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
 	return (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
+}
+
+#else
+/* Generic fallback */
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	(void)u;
+	(void)signal;
+	(void)s;
+	/*
+	 * Best-effort heuristic: without architecture-specific fault info,
+	 * we cannot reliably distinguish read from write.
+	 */
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	(void)u;
+	return 0;
 }
 
 #endif /* architecture dispatch for classify_fault / get_fault_pc */
@@ -3429,7 +3424,6 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 			}
 		}
 	}
-
 #endif
 
 	if(!argn){ return 0; }	// Can't match fault address with any argument
