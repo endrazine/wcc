@@ -84,7 +84,7 @@ function fuzzargs(a,b,c,d,e,f, seed, rate)
 	-- fd, fd2, heap buffer pre-computed at load time (see top of script)
 	-- No libc calls here -- safe to call with globals tracing active.
 
-	rargs = { -128, -1, 0, 1, 16, 32, 64, 100, 127, -32768, -129, 128, 255, 256, 512, 1000, 1024, 4096, 32767, -2147483648, -100663046, -32769, 32768, 65535, 65536, 100663045, 2147483647, fuzz_fd, fuzz_fd2, fuzz_heap, "/etc/passwd", "/invalid/nonexistent", "/tmp/out.txt", "/bin/ls", "/bin/sh", "/tmp/", "/etc/shadow", "/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "%n%n%n%n%n%n%n%n", "%h%h%h%h%h%h%h%s%s%s%s", bargv, 0x424242, inet_src_str }
+	rargs = { -128, -1, 0, 1, 16, 32, 64, 100, 127, -32768, -129, 128, 255, 256, 512, 1000, 1024, 4096, 32767, -2147483648, -100663046, -32769, 32768, 65535, 65536, 100663045, 2147483647, fuzz_fd, fuzz_fd2, fuzz_heap, "/etc/passwd", "/invalid/nonexistent", "/tmp/out.txt", "/bin/ls", "/bin/sh", "/tmp/", "/etc/shadow", "/zzzz...zzz", "%n%n%n%n%n%n", "%s%s%s%s%s%s", "%ls%ls%ls%ls%ls%ls", "%hhn%hhn%hhn%hhn%hhn%hhn", bargv, 0x424242, inet_src_str }
 
 	local nrargs = #rargs
 
@@ -508,16 +508,17 @@ function testfunc(f, num)
 	-- Row 3: All mapped path strings
 	-- Row 4: All mapped pattern-filled buffers
 	-- Row 5: Duplicate of row 3
+
 	testarg = {
-		arg1 = { 0x41414141, arg1rec, arg1s, arg1r, arg1s },
-		arg2 = { 0x42424242, arg2rec, arg2s, arg2r, arg2s },
-		arg3 = { 0x43434343, arg3rec, arg3s, arg3r, arg3s },
-		arg4 = { 0x44444444, arg4rec, arg4s, arg4r, arg4s },
-		arg5 = { 0x45454545, arg5rec, arg5s, arg5r, arg5s },
-		arg6 = { 0x46464646, arg6rec, arg6s, arg6r, arg6s }
+		arg1 = { 0x41414141, arg1rec, arg1s, arg1r, arg1s,  "%s%s%s%s%s", "%n%n%n%n%n", arg1rec,    arg1rec,    arg1rec,  arg1rec  },
+		arg2 = { 0x42424242, arg2rec, arg2s, arg2r, arg2s,  0x42424242,   0x42424242,   "%s%s%s%s", "%n%n%n%n", 1024,     1024     },
+		arg3 = { 0x43434343, arg3rec, arg3s, arg3r, arg3s,  0x43434343,   0x43434343,   0x43434343, 0x43434343, "%s%s%s", "%n%n%n" },
+		arg4 = { 0x44444444, arg4rec, arg4s, arg4r, arg4s,  0x44444444,   0x44444444,   0x44444444, 0x44444444, 0x44444444, 0x44444444 },
+		arg5 = { 0x45454545, arg5rec, arg5s, arg5r, arg5s,  0x45454545,   0x45454545,   0x45454545, 0x45454545, 0x45454545, 0x45454545 },
+		arg6 = { 0x46464646, arg6rec, arg6s, arg6r, arg6s,  0x46464646,   0x46464646,   0x46464646, 0x46464646, 0x46464646, 0x46464646 }
 	}
 
-	local num_deterministic = 5
+	local num_deterministic = 11
 
 	-- Allocate status buffer once for waitpid()
 	local wstatus = malloc(4)
