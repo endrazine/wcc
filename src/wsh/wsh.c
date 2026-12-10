@@ -880,6 +880,56 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return 0;
 }
 
+#elif defined(__sparc__) && (defined(__arch64__) || defined(__sparcv9__))
+
+/*
+ * SPARC V9 (sparc64) exposes no access type to userspace: si_code only
+ * distinguishes MAPERR/ACCERR, and the sigcontext has no page-fault error code
+ * (unlike x86 REG_ERR / AArch64 ESR). So decode the faulting instruction.
+ * si_addr is byte-precise on sparc64, so no arch-specific fault-address helper
+ * is needed (contrast s390x's page-granular si_addr).
+ *
+ * Faulting instruction address is the trap PC: uc_mcontext.mc_gregs[MC_PC].
+ * SPARC data traps are precise and tpc points AT the load/store (delay slot
+ * included), so no MIPS-style delay-slot fixup.
+ *
+ * Format-3 memory ops: op == 0b11 (bits 31..30). Within that, the store bit is
+ * op3 & 0x04 (op3 = bits 24..19): set => store, clear => load -- holds across
+ * integer and FP load/store (ld=0x00..ldx=0x0b, ldf=0x20/lddf=0x23;
+ * st=0x04..stx=0x0e, stf=0x24/stdf=0x27). swap(0x0f)/ldstub(0x0d)/cas(0x3c,0x3e)
+ * are read-modify-write and fall out as WRITE, which is fine for str/mem code.
+ */
+#ifndef MC_PC
+#define MC_PC 1   /* sparc64 <sys/ucontext.h>: mc_gregs index of %pc */
+#endif
+
+static inline unsigned int sparc_classify_opcode(uint32_t insn)
+{
+	unsigned int op  = insn >> 30;		/* bits 31..30 */
+	unsigned int op3 = (insn >> 19) & 0x3F;	/* bits 24..19 */
+
+	if (op != 3)				/* not a format-3 memory op */
+		return FAULT_UNKNOWN;
+	return (op3 & 0x04) ? FAULT_WRITE : FAULT_READ;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
+
+	/* Exec fault: faulting data address == instruction pointer */
+	if (s->si_addr == (void *)pc)
+		return FAULT_EXEC;
+
+	/* native-endian fetch on the big-endian CPU */
+	return sparc_classify_opcode(*(const volatile uint32_t *)pc);
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
+}
+
 #endif /* architecture dispatch for classify_fault / get_fault_pc */
 
 /*
@@ -3379,56 +3429,6 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 			}
 		}
 	}
-
-#elif defined(__sparc__) && (defined(__arch64__) || defined(__sparcv9__))
-
-/*
- * SPARC V9 (sparc64) exposes no access type to userspace: si_code only
- * distinguishes MAPERR/ACCERR, and the sigcontext has no page-fault error code
- * (unlike x86 REG_ERR / AArch64 ESR). So decode the faulting instruction.
- * si_addr is byte-precise on sparc64, so no arch-specific fault-address helper
- * is needed (contrast s390x's page-granular si_addr).
- *
- * Faulting instruction address is the trap PC: uc_mcontext.mc_gregs[MC_PC].
- * SPARC data traps are precise and tpc points AT the load/store (delay slot
- * included), so no MIPS-style delay-slot fixup.
- *
- * Format-3 memory ops: op == 0b11 (bits 31..30). Within that, the store bit is
- * op3 & 0x04 (op3 = bits 24..19): set => store, clear => load -- holds across
- * integer and FP load/store (ld=0x00..ldx=0x0b, ldf=0x20/lddf=0x23;
- * st=0x04..stx=0x0e, stf=0x24/stdf=0x27). swap(0x0f)/ldstub(0x0d)/cas(0x3c,0x3e)
- * are read-modify-write and fall out as WRITE, which is fine for str/mem code.
- */
-#ifndef MC_PC
-#define MC_PC 1   /* sparc64 <sys/ucontext.h>: mc_gregs index of %pc */
-#endif
-
-static inline unsigned int sparc_classify_opcode(uint32_t insn)
-{
-	unsigned int op  = insn >> 30;		/* bits 31..30 */
-	unsigned int op3 = (insn >> 19) & 0x3F;	/* bits 24..19 */
-
-	if (op != 3)				/* not a format-3 memory op */
-		return FAULT_UNKNOWN;
-	return (op3 & 0x04) ? FAULT_WRITE : FAULT_READ;
-}
-
-static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
-{
-	uintptr_t pc = (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
-
-	/* Exec fault: faulting data address == instruction pointer */
-	if (s->si_addr == (void *)pc)
-		return FAULT_EXEC;
-
-	/* native-endian fetch on the big-endian CPU */
-	return sparc_classify_opcode(*(const volatile uint32_t *)pc);
-}
-
-static inline uintptr_t get_fault_pc(ucontext_t *u)
-{
-	return (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
-}
 
 #endif
 
