@@ -24,8 +24,17 @@
 
 # libsframe split out of binutils in 2.40; older binutils (e.g. Debian
 # bullseye 2.35, buster 2.31) have none, and libbfd.a there doesn't need it.
-# Link it only when present.
-SFRAMELIB := $(shell printf 'int main(void){return 0;}' | $(CC) -xc - -l:libsframe.a -o /dev/null 2>/dev/null && echo -l:libsframe.a)
+# When libbfd.a does need sframe_*, supply libsframe: prefer the static
+# archive, then the -dev shared lib, then the versioned runtime .so by path
+# (new-binutils hosts without libsframe-dev, e.g. sparc64 on debian-ports).
+SFRAME_MA := $(shell $(CC) -print-multiarch 2>/dev/null)
+SFRAMELIB := $(shell \
+  t=$$(mktemp -d 2>/dev/null || echo /tmp); echo 'int main(void){return 0;}' > $$t/sf.c; \
+  if   $(CC) $$t/sf.c -l:libsframe.a -o $$t/sf 2>/dev/null; then echo -l:libsframe.a; \
+  elif $(CC) $$t/sf.c -lsframe       -o $$t/sf 2>/dev/null; then echo -lsframe; \
+  else so=$$(ls /usr/lib/$(SFRAME_MA)/libsframe.so.* /usr/lib/libsframe.so.* 2>/dev/null | head -n1); \
+       if [ -n "$$so" ] && $(CC) $$t/sf.c "$$so" -o $$t/sf 2>/dev/null; then echo "$$so"; fi; \
+  fi; rm -f $$t/sf.c $$t/sf 2>/dev/null)
 
 CFLAGS := -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fstack-protector-all -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic  -O0 -ggdb -g3 -lbfd
 #-D_FORTIFY_SOURCE=2 -O2
