@@ -862,22 +862,35 @@ static inline uintptr_t s390_fault_addr(siginfo_t *s, ucontext_t *u)
 #elif defined(__sparc__) && (defined(__arch64__) || defined(__sparcv9__))
 
 /*
- * SPARC V9 (sparc64) exposes no access type to userspace: si_code only
- * distinguishes MAPERR/ACCERR, and the sigcontext has no page-fault error code
- * (unlike x86 REG_ERR / AArch64 ESR). So decode the faulting instruction.
- * si_addr is byte-precise on sparc64, so no arch-specific fault-address helper
- * is needed (contrast s390x's page-granular si_addr).
+ * SPARC V9 (sparc64) exposes no access type to userspace (si_code is only
+ * MAPERR/ACCERR, no page-fault error code), so decode the faulting instruction.
+ * si_addr is byte-precise, so no arch fault-address helper is needed.
  *
- * Trap PC = uc_mcontext.mc_gregs[MC_PC]. SPARC data traps are precise and tpc
- * points AT the load/store (delay slot included), so no MIPS-style fixup.
+ * sparc64 Linux hands the SA_SIGINFO handler a pointer to the kernel
+ * struct sigcontext -- NOT a glibc ucontext_t. uc_mcontext.mc_gregs does not
+ * hold the trap registers here (empirically verified: all zero). The register
+ * save is sigc_regs = { u_regs[16]; tstate; tpc; tnpc; ... }; the faulting
+ * instruction address is tpc at byte offset 264 (tnpc at 272). We reinterpret
+ * the incoming pointer with a minimal local struct matching that fixed ABI.
  *
- * Format-3 memory op: op==0b11 (bits 31..30); store bit is op3 & 0x04
- * (op3 = bits 24..19): set=>store, clear=>load, across integer and FP
- * load/store. swap/ldstub/cas are RMW and fall out as WRITE (fine for str/mem).
+ * Format-3 memory op: op==0b11 (bits 31..30); store bit op3 & 0x04 (op3 = bits
+ * 24..19): set=>store, clear=>load, across integer and FP ld/st. swap/ldstub/
+ * cas are read-modify-write and fall out as WRITE (fine for str/mem code).
  */
-#ifndef MC_PC
-#define MC_PC 1   /* sparc64 <sys/ucontext.h>: mc_gregs index of %pc */
-#endif
+struct wsh_sparc64_sigcontext {
+	unsigned char sigc_info[128];	/* off 0   : siginfo copy            */
+	unsigned long u_regs[16];	/* off 128 : globals + outs          */
+	unsigned long tstate;		/* off 256                           */
+	unsigned long tpc;		/* off 264 : faulting instruction    */
+	unsigned long tnpc;		/* off 272                           */
+	unsigned int  y;
+	unsigned int  fprs;
+};
+
+static inline uintptr_t sparc_trap_pc(ucontext_t *u)
+{
+	return (uintptr_t)((const struct wsh_sparc64_sigcontext *)u)->tpc;
+}
 
 static inline unsigned int sparc_classify_opcode(uint32_t insn)
 {
@@ -891,9 +904,13 @@ static inline unsigned int sparc_classify_opcode(uint32_t insn)
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
 {
-	uintptr_t pc = (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
+	uintptr_t pc = sparc_trap_pc(u);
 
-	if (s->si_addr == (void *)pc)
+	/* never dereference a null/misaligned PC inside the handler */
+	if (pc == 0 || (pc & 3))
+		return FAULT_UNKNOWN;
+
+	if (s->si_addr == (void *)pc)		/* exec fault */
 		return FAULT_EXEC;
 
 	return sparc_classify_opcode(*(const volatile uint32_t *)pc);
@@ -901,7 +918,7 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
-	return (uintptr_t)u->uc_mcontext.mc_gregs[MC_PC];
+	return sparc_trap_pc(u);
 }
 
 #else
