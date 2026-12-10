@@ -7,7 +7,19 @@
 # This file is licensed under MIT License.
 #
 
-OBJLIB := ./lua/src/liblua.a ./openlibm/libopenlibm.a ./librustdemangle/target/release/librust_demangle.a
+# librustdemangle fetches rustc-demangle from crates.io at build time. On a
+# host that cannot reach crates.io (NAT/offline), set WCC_NO_RUST=1: skip
+# cargo and link a stub rust_demangle() instead. The Rust demangler only
+# prettifies Rust symbol names and is not needed for the SAL benchmark.
+ifeq ($(WCC_NO_RUST),)
+RUST_OBJ  := ./librustdemangle/target/release/librust_demangle.a
+RUST_PREP := cd librustdemangle && cargo build --release
+else
+RUST_OBJ  := rust_demangle_stub.o
+RUST_PREP := printf 'char *rust_demangle(const char *s){ extern char *strdup(const char*); return s ? strdup(s) : (char*)0; }\n' > rust_demangle_stub.c && $(CC) $(CFLAGS) -c rust_demangle_stub.c -o rust_demangle_stub.o
+endif
+
+OBJLIB := ./lua/src/liblua.a ./openlibm/libopenlibm.a $(RUST_OBJ)
 
 CFLAGS := -rdynamic -W -Wall -Wextra -O0 -ggdb -g3 -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-int-conversion -I./include -rdynamic -I../../include/ -I./luajit-2.0/src/ -Wl,-E -Wl,-z,now
 #OBJLIB := ./luajit-2.0/src/libluajit.a ./openlibm/libopenlibm.a
@@ -28,7 +40,7 @@ endif
 MUSL_SYSROOT := /usr/include/x86_64-linux-musl
 
 all::
-	cd librustdemangle && cargo build --release
+	$(RUST_PREP)
 	cd openlibm && make CFLAGS="-fpie -fPIC"
 	cd lua && make linux CFLAGS="-fpie -fPIC"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wsh.c -o wsh.o -c -fpie -fPIC -ldl -lreadline
