@@ -19,9 +19,18 @@ RUST_OBJ  := rust_demangle_stub.o
 RUST_PREP := printf 'char *rust_demangle(const char *s){ extern char *strdup(const char*); return s ? strdup(s) : (char*)0; }\n' > rust_demangle_stub.c && $(CC) $(CFLAGS) -c rust_demangle_stub.c -o rust_demangle_stub.o
 endif
 
-OBJLIB := ./lua/src/liblua.a ./openlibm/libopenlibm.a $(RUST_OBJ)
+# Math library: prefer the platform libm; fall back to the bundled openlibm
+# only if the toolchain genuinely cannot link -lm. Decided by a link test
+# (robust to multiarch paths / linker scripts), mirroring wcc's SFRAMELIB probe.
+MATHLIB := $(shell printf 'extern double sin(double);int main(void){return (int)sin(0.0);}\n' > .wsh_mathtest.c; if $(CC) .wsh_mathtest.c -lm -o .wsh_mathtest.bin >/dev/null 2>&1; then echo -lm; else echo BUNDLED; fi; rm -f .wsh_mathtest.c .wsh_mathtest.bin)
+ifeq ($(MATHLIB),BUNDLED)
+MATHLIB := ./openlibm/libopenlibm.a
+NEED_OPENLIBM := 1
+endif
 
-CFLAGS := -rdynamic -W -Wall -Wextra -O0 -ggdb -g3 -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-int-conversion -I./include -rdynamic -I../../include/ -I./luajit-2.0/src/ -Wl,-E -Wl,-z,now
+OBJLIB := ./lua/src/liblua.a $(MATHLIB) $(RUST_OBJ)
+
+CFLAGS := -rdynamic -W -Wall -Wextra -O0 -ggdb -g3 -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-int-conversion -I./include -rdynamic -I../../include/ -I./lua/src -Wl,-E -Wl,-z,now
 #OBJLIB := ./luajit-2.0/src/libluajit.a ./openlibm/libopenlibm.a
 
 unamem := $(shell uname -m)
@@ -41,7 +50,7 @@ MUSL_SYSROOT := /usr/include/x86_64-linux-musl
 
 all::
 	$(RUST_PREP)
-	cd openlibm && make CFLAGS="-fpie -fPIC"
+	@if [ -n "$(NEED_OPENLIBM)" ]; then cd openlibm && make CFLAGS="-fpie -fPIC"; else echo "== system libm (-lm): skipping openlibm build"; fi
 	cd lua && make linux CFLAGS="-fpie -fPIC"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wsh.c -o wsh.o -c -fpie -fPIC -ldl -lreadline
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wshmain.c -o wshmain.o -c -fpie -fPIC -ldl -lreadline
