@@ -3405,10 +3405,11 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 	unsigned int i = 0;
 	unsigned int argn = 0;
 	symbols_t *s = 0;
+	unsigned long int pgmask = (unsigned long int)getpagesize() - 1;
 
 	if(!reason) { return 0; }		// No error
 	if(!faultaddr) { return 0; }		// No Address
-	if(faultaddr < 0x1000) { return 0; }	// Address in first page
+	if(faultaddr <= pgmask) { return 0; }	// Address in first page
 	if(faultaddr > 0xf000000000000000) { return 0; }	// Address out of userland
 	switch(reason){
 	case 1:	// read
@@ -3425,7 +3426,7 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 	}
 
 	for(i=1; i<=7; i++){
-		if((faultaddr & ~0xfff) == (arg[i] & ~0xfff)){ argn = i; }
+		if((faultaddr & ~pgmask) == (arg[i] & ~pgmask)){ argn = i; }
 	}
 
 #if defined(__s390x__)
@@ -4744,12 +4745,17 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
         printf("    * scan_syms: %s, nsym=%u, sz=%lu\n", libname, nsym, sz);
     }
 
-#ifdef __GLIBC__
-    while ((sym)&&(!msync((long unsigned int)sym &~0xfff,4096,0))) {
-#else
-    // FIXED: Use the provided nsym parameter properly
-    for (unsigned int cnt = 0; cnt < nsym && sym; cnt++, sym++) {
-#endif
+    /*
+     * Both glibc and musl now loop over the exact symbol count the caller
+     * derived (parse_dyn via .dynsym->.dynstr adjacency; sym_callback via the
+     * hash tables). The old glibc path gated every iteration on
+     * msync(sym & ~0xfff, 4096, 0), which hard-codes a 4 KB page and length:
+     * on hosts with larger pages (sparc64 = 8 KB) msync returns EINVAL
+     * whenever sym's 4 KB-aligned base is not also page-aligned, so the loop
+     * is skipped entirely and 0 symbols import from that library (e.g. libc,
+     * leaving malloc() unbound). The st_name >= sz guard below backstops nsym.
+     */
+    for (cnt = 0; cnt < nsym && sym; cnt++, sym++) {
         func = 0;
         if (sym->st_name >= sz) {
             if (wsh->opt_verbose) {
@@ -4830,7 +4836,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 free(luacmd);
                 scan_symbol(demangled, libname, ELF_ST_BIND(sym->st_info));
             } else {
-                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync(address &~0xfff,4096,0) == 0)) {
+                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync((void *)(address & ~((unsigned long)getpagesize() - 1)), getpagesize(), 0) == 0)) {
                     lua_pushlstring(wsh->L, (char *) address, sym->st_size);
                     lua_setglobal(wsh->L, symname);
                 }
@@ -4838,11 +4844,6 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
         }
 
         free(demangled);
-        
-#ifdef __GLIBC__
-        cnt++;
-        sym++;
-#endif
     }
     
     if (wsh->opt_verbose) {
@@ -7606,7 +7607,7 @@ int ralloc(lua_State * L)
 	mymemset(ptr, poison ? poison : default_poison + global_xalloc, sz);	// map with default poison bytes
 	global_xalloc++;
 
-	mymemset(ptr,poison, size % 4096);
+	mymemset(ptr,poison, size % getpagesize());
 
 	mprotect(ptr, sz, PROT_READ);
 
@@ -7642,11 +7643,11 @@ int xalloc(lua_State * L)
 	read_arg2(poison);
 	read_arg3(perms);
 
-	size = size % 4096;
+	size = size % getpagesize();
 
 	sz = getpagesize()*3;
 
-	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER-0x1000;
+	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER-getpagesize();
 	ptr = mmap(baseaddr, sz, PROT_WRITE|PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 
 	if(ptr == MAP_FAILED){
@@ -7696,7 +7697,7 @@ void xfree(lua_State * L)
 	sz = 3*getpagesize();
 	read_arg1(ptr);
 
-	trueptr = ((unsigned long int)ptr & ~0xfff)-0x1000;
+	trueptr = (void *)(((unsigned long int)ptr & ~((unsigned long int)getpagesize() - 1)) - getpagesize());
 	mprotect(trueptr, sz, PROT_EXEC | PROT_READ | PROT_WRITE);
 	memset(trueptr, 0x00, sz);
 	munmap(trueptr, sz);
