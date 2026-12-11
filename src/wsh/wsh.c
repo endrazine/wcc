@@ -6843,7 +6843,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		wsh->firsterrno = errno;
 	}			// Save first errno as firsterrno (treated separately)
 
-	if (((wsh->totsignals == 0) && !was_in_call) || (wsh->opt_verbose)) {
+	if (((wsh->totsignals == 0) && !was_in_call) || 1) {
 		fprintf(stderr, "\n%s[%s]\t%s\t%p  pc=%p" BLUE "  (%s)\n" NORMAL, accesscolor, signame, hfault, (void *)get_fault_addr(s, u), (void *)get_fault_pc(u), sicode);
 
 		{
