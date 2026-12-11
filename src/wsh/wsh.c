@@ -4963,7 +4963,20 @@ void parse_dyn(struct link_map *map)
 		}
 	}
 
-	scan_syms(dynstr, dynsym, dynstrsz, map->l_name, 0);
+	/*
+	 * Derive the symbol count from the .dynsym -> .dynstr adjacency: the
+	 * string table immediately follows the symbol table in a normal ELF,
+	 * and parse_dyn has no DT_ tag that gives the count. Without this,
+	 * nsym stays 0 and scan_syms' `cnt < nsym` loop imports nothing from
+	 * the in-memory .dynsym on glibc, so libc functions such as malloc
+	 * never get bound. dynsym/dynstr are already in the same (possibly
+	 * l_addr-adjusted) address space here, so the subtraction is valid.
+	 */
+	unsigned int nsym = 0;
+	if (dynstr && dynsym && (char *)dynstr > (char *)dynsym) {
+		nsym = (unsigned int)(((char *)dynstr - (char *)dynsym) / sizeof(Elf_Sym));
+	}
+	scan_syms(dynstr, dynsym, dynstrsz, map->l_name, nsym);
 }
 
 #ifndef __GLIBC__
