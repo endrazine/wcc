@@ -936,6 +936,80 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return sparc_trap_pc(u);
 }
 
+#elif defined(__loongarch__)
+
+/*
+ * LoongArch64. The kernel exposes no access-type bit to the SA_SIGINFO handler
+ * (the fault cause lives in the ESTAT/BADV CSRs, not in ucontext), so -- as on
+ * sparc64 and riscv -- we decode the faulting instruction to tell READ from
+ * WRITE. The PC is uc_mcontext.__pc; si_addr is already byte-precise, so the
+ * generic get_fault_addr() (si_addr) is correct here and needs no helper.
+ *
+ * LoongArch instructions are fixed 32-bit. We classify the two memory-access
+ * families glibc's string/mem routines actually use:
+ *   - 2RI12 (opcode = insn[31:22]): ld/st.{b,h,w,d}, ld.{bu,hu,wu}, preld,
+ *     fld/fst.{s,d}, and LSX/LASX vld/vst/xvld/xvst.
+ *   - 3R indexed (insn[31:24]==0x38, subcode = insn[23:15]): ldx/stx.*,
+ *     fldx/fstx.*, vldx/vstx, xvldx/xvstx.
+ * Anything else (ll/sc, atomics, unrecognised) is an honest FAULT_UNKNOWN
+ * rather than a guessed READ/WRITE.
+ */
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.__pc;
+	uint32_t insn;
+	unsigned int op10, sub;
+	(void)signal;
+
+	/* Instruction-fetch fault: si_addr is the PC itself. Decide here and do
+	 * NOT dereference the PC (that would re-fault inside the handler). */
+	if (s->si_addr == (void *)pc)
+		return FAULT_EXEC;
+	if (pc == 0 || (pc & 3))
+		return FAULT_UNKNOWN;
+
+	insn = *(const volatile uint32_t *)pc;
+
+	/* 2RI12 base / float / vector load-store: opcode is insn[31:22]. */
+	op10 = (insn >> 22) & 0x3ff;
+	switch (op10) {
+	case 0x0a0: case 0x0a1: case 0x0a2: case 0x0a3:	/* ld.{b,h,w,d}    */
+	case 0x0a8: case 0x0a9: case 0x0aa:		/* ld.{bu,hu,wu}   */
+	case 0x0ab:					/* preld           */
+	case 0x0ac: case 0x0ae:				/* fld.{s,d}       */
+	case 0x0b0: case 0x0b2:				/* vld, xvld       */
+		return FAULT_READ;
+	case 0x0a4: case 0x0a5: case 0x0a6: case 0x0a7:	/* st.{b,h,w,d}    */
+	case 0x0ad: case 0x0af:				/* fst.{s,d}       */
+	case 0x0b1: case 0x0b3:				/* vst, xvst       */
+		return FAULT_WRITE;
+	}
+
+	/* 3R indexed load-store: insn[31:24]==0x38, subcode is insn[23:15]. */
+	if (((insn >> 24) & 0xff) == 0x38) {
+		sub = (insn >> 15) & 0x1ff;
+		switch (sub) {
+		case 0x020: case 0x028: case 0x030: case 0x038:	/* stx.{b,h,w,d}  */
+		case 0x070: case 0x078:				/* fstx.{s,d}     */
+		case 0x088: case 0x098:				/* vstx, xvstx    */
+			return FAULT_WRITE;
+		case 0x000: case 0x008: case 0x010: case 0x018:	/* ldx.{b,h,w,d}  */
+		case 0x040: case 0x048: case 0x050:		/* ldx.{bu,hu,wu} */
+		case 0x058:					/* preldx         */
+		case 0x060: case 0x068:				/* fldx.{s,d}     */
+		case 0x080: case 0x090:				/* vldx, xvldx    */
+			return FAULT_READ;
+		}
+	}
+
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.__pc;
+}
+
 #else
 /* Generic fallback */
 
@@ -1667,10 +1741,10 @@ int add_symbol(char *symbol, char *libname, char *htype, char *hbind, unsigned l
 	s = calloc(1, sizeof(symbols_t));
 	if(!s){ fprintf(stderr, "Error: calloc() = %s\n", strerror(errno)); return -1; }
 	s->addr = addr;
-	s->symbol = strdup(symbol);
+	s->symbol = strdup(symbol ? symbol : "");
 	s->size = size;
 	s->value = value;
-	s->libname = strdup(libname);
+	s->libname = strdup(libname ? libname : "");
 	s->htype = strdup(htype);
 	s->hbind = strdup(hbind);
 
@@ -2262,13 +2336,18 @@ static int dynsym_bind_by_name(struct link_map *lm, const char *name)
 */
 int load_indirect_functions(lua_State * L)
 {
-	struct libc_ifunc_impl entries[MAX_NUM_IMPL];
+	/* Zero-initialised: __libc_ifunc_impl_list() can return a count larger
+	 * than the number of slots it actually fills (observed on LoongArch
+	 * glibc), so unwritten slots must read back as {NULL,...} to be skipped
+	 * below rather than walked as uninitialised stack garbage. */
+	struct libc_ifunc_impl entries[MAX_NUM_IMPL] = {0};
 	size_t i = 0;
 	int retv = 0;
 	char *luacmd;
 
     for(const char** function_name = indirect_function_names; *function_name; function_name++) {
         size_t num_entries = __libc_ifunc_impl_list(*function_name, entries, MAX_NUM_IMPL);
+	if (num_entries > MAX_NUM_IMPL) { num_entries = MAX_NUM_IMPL; }
 
 	void *addr =  dlsym(NULL, *function_name);
 
@@ -2300,6 +2379,11 @@ int load_indirect_functions(lua_State * L)
 	free(luacmd);
 
         for(i = 0; i < num_entries; i++) {
+		/* __libc_ifunc_impl_list() can report an implementation with a NULL
+		 * name (seen on LoongArch glibc): a nameless entry cannot be
+		 * registered as a Lua function anyway, and strdup(NULL) faults in
+		 * add_symbol(). Skip it. */
+		if (!entries[i].name) { continue; }
 #ifdef __GLIBC__
 		if (dladdr1((void*)((uintptr_t)entries[i].fn), &info, (void **) &mydlsym, RTLD_DL_SYMENT)) {
 			retv = add_symbol(entries[i].name, info.dli_fname, "Function", "Global", (void*)((uintptr_t)entries[i].fn)-info.dli_fbase, 8, (void*)((uintptr_t)entries[i].fn));
@@ -2331,10 +2415,11 @@ int load_indirect_functions(lua_State * L)
 */
 int print_indirect_functions(lua_State * L)
 {
-    struct libc_ifunc_impl entries[MAX_NUM_IMPL];
+    struct libc_ifunc_impl entries[MAX_NUM_IMPL] = {0};
 
     for(const char** function_name = indirect_function_names; *function_name; function_name++) {
         size_t num_entries = __libc_ifunc_impl_list(*function_name, entries, MAX_NUM_IMPL);
+	if (num_entries > MAX_NUM_IMPL) { num_entries = MAX_NUM_IMPL; }
 
 	void *addr =  dlsym(NULL, *function_name);
 
@@ -7740,7 +7825,7 @@ int xalloc(lua_State * L)
 
 	sz = getpagesize()*3;
 
-	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER-0x1000;
+	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER - getpagesize();
 	ptr = mmap(baseaddr, sz, PROT_WRITE|PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 
 	if(ptr == MAP_FAILED){

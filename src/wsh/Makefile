@@ -51,7 +51,7 @@ MUSL_SYSROOT := /usr/include/x86_64-linux-musl
 all::
 	$(RUST_PREP)
 	@if [ -n "$(NEED_OPENLIBM)" ]; then cd openlibm && make CFLAGS="-fpie -fPIC"; else echo "== system libm (-lm): skipping openlibm build"; fi
-	cd lua && make linux CFLAGS="-fpie -fPIC"
+	cd lua/src && make liblua.a CFLAGS="-fpie -fPIC"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wsh.c -o wsh.o -c -fpie -fPIC -ldl -lreadline
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wshmain.c -o wshmain.o -c -fpie -fPIC -ldl -lreadline
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) helper.c -o helper.o -c -fpie -fPIC
