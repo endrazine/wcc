@@ -4952,7 +4952,8 @@ void parse_dyn(struct link_map *map)
 	 * to low, unmapped addresses. Detect this via msync and add the
 	 * library's load bias (l_addr) to get the runtime address.
 	 */
-	if (dynsym && msync((unsigned long)dynsym & ~0xfff, 4096, 0) != 0) {
+	unsigned long pgsz = (unsigned long)getpagesize();
+	if (dynsym && msync((void *)((unsigned long)dynsym & ~(pgsz - 1)), pgsz, 0) != 0) {
 		if (wsh->opt_verbose) {
 			printf("    * parse_dyn: dynsym %p not mapped, adding l_addr=0x%lx\n",
 			       (void*)dynsym, (unsigned long)map->l_addr);
