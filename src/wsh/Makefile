@@ -16,7 +16,7 @@ RUST_OBJ  := ./librustdemangle/target/release/librust_demangle.a
 RUST_PREP := cd librustdemangle && cargo build --release
 else
 RUST_OBJ  := rust_demangle_stub.o
-RUST_PREP := printf 'char *rust_demangle(const char *s){ extern char *strdup(const char*); return s ? strdup(s) : (char*)0; }\n' > rust_demangle_stub.c && $(CC) $(CFLAGS) -c rust_demangle_stub.c -o rust_demangle_stub.o
+RUST_PREP := printf '__attribute__((weak)) char *rust_demangle(const char *s){ extern char *strdup(const char*); return s ? strdup(s) : (char*)0; }\n' > rust_demangle_stub.c && $(CC) $(CFLAGS) -c rust_demangle_stub.c -o rust_demangle_stub.o
 endif
 
 # Math library: prefer the platform libm; fall back to the bundled openlibm
