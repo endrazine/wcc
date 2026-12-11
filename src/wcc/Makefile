@@ -36,6 +36,15 @@ SFRAMELIB := $(shell \
        if [ -n "$$so" ] && $(CC) $$t/sf.c "$$so" -o $$t/sf 2>/dev/null; then echo "$$so"; fi; \
   fi; rm -f $$t/sf.c $$t/sf 2>/dev/null)
 
+# libbfd gained zstd-compressed-section support in binutils 2.40; older
+# libbfd.a (e.g. buster 2.31) doesn't reference zstd. Link -lzstd only when
+# available, mirroring SFRAMELIB above, so hosts without libzstd still build.
+ZSTDLIB := $(shell \
+  t=$$(mktemp -d 2>/dev/null || echo /tmp); echo 'int main(void){return 0;}' > $$t/zs.c; \
+  if   $(CC) $$t/zs.c -l:libzstd.a -o $$t/zs 2>/dev/null; then echo -l:libzstd.a; \
+  elif $(CC) $$t/zs.c -lzstd       -o $$t/zs 2>/dev/null; then echo -lzstd; \
+  fi; rm -f $$t/zs.c $$t/zs 2>/dev/null)
+
 CFLAGS := -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fstack-protector-all -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic  -O0 -ggdb -g3 -lbfd
 #-D_FORTIFY_SOURCE=2 -O2
 
@@ -43,7 +52,7 @@ WCC :=  ./wcc
 FILE := file
 
 all::
-	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty -lzstd -lelf $(ELF_EXTRA_LIBS) -lcapstone
+	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty $(ZSTDLIB) -lelf $(ELF_EXTRA_LIBS) -lcapstone
 #	$(CC) $(CFLAGS) -m32 -Wl,-rpath /home/jonathan/solution-exp/unlinking/awareness/self/wcc/src/wcc/lib32/  wcc.c -o wcc32 -lelf $(ELF_EXTRA_LIBS) ./lib32/libbfd-2.24-system.so ./lib32/libcapstone.so.3
 
 	cp wcc ../../bin/  || :
