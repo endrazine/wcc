@@ -74,7 +74,9 @@ static arch_info_t supported_archs[] = {
 	{ "sparc64", { "sparcv9", "", ""}, CS_ARCH_SPARC, CS_MODE_64 | CS_MODE_BIG_ENDIAN, EM_SPARCV9, "SPARC 64-bit (v9)", "SPARC" },
 
 	// Legacy/Embedded processors
+#ifdef CS_ARCH_M68K
 	{ "m68k", { "68k", "motorola68k", ""}, CS_ARCH_M68K, CS_MODE_BIG_ENDIAN, EM_68K, "Motorola 68000 family", "Legacy" },
+#endif
 	{ "systemz", { "s390x", "sysz", "zarch"}, CS_ARCH_SYSZ, CS_MODE_BIG_ENDIAN, EM_S390, "IBM System Z (s390x)", "Mainframe" },
 	{ "xcore", { "", "", ""}, CS_ARCH_XCORE, CS_MODE_BIG_ENDIAN, 0, "XMOS XCore", "Embedded" },
 
