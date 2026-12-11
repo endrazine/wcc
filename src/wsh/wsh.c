@@ -180,8 +180,12 @@ void init_struct2c(lua_State * L);
 #define Elf_Addr    Elf64_Addr
 #define Elf_Sword   Elf64_Sxword
 #define Elf_Section Elf64_Half
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF64_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF64_ST_TYPE
+#endif
 #define Elf_Rel     Elf64_Rel
 #define Elf_Rela    Elf64_Rela
 #define ELF_R_SYM   ELF64_R_SYM
@@ -203,8 +207,12 @@ void init_struct2c(lua_State * L);
 #define Elf_Addr    Elf32_Addr
 #define Elf_Sword   Elf64_Sword
 #define Elf_Section Elf32_Half
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF32_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF32_ST_TYPE
+#endif
 #define Elf_Rel     Elf32_Rel
 #define Elf_Rela    Elf32_Rela
 #define ELF_R_SYM   ELF32_R_SYM
@@ -3458,9 +3466,18 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 
 	s = public_symbol_from_addr(arg[0]);
 	if (!s) { s = symbol_from_addr(arg[0]); }
+	if (!s) { return 0; }
 
 	if(!wsh->learnfile){
-		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
+		const char *path = wsh->learnlog
+			? wsh->learnlog : DEFAULT_LEARN_FILE;
+
+		wsh->learnfile = fopen(path, "a+");
+
+		if(!wsh->learnfile){
+			perror(path);
+			return 0;
+		}
 	}
 
 	fprintf(wsh->learnfile, "TAG %s %s argument%u %s %ld\n", s->libname, s->symbol, argn, tag, offset);
@@ -3490,7 +3507,15 @@ int prototypes(lua_State * L)
 	read_arg3(patterntag);
 
 	if(!wsh->learnfile){
-		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
+		const char *path = wsh->learnlog
+			? wsh->learnlog : DEFAULT_LEARN_FILE;
+
+		wsh->learnfile = fopen(path, "a+");
+
+		if(!wsh->learnfile){
+			perror(path);
+			return 0;
+		}
 	}
 
 	fseek(wsh->learnfile, 0, SEEK_SET);
@@ -3669,7 +3694,15 @@ int prototypes_c(lua_State * L)
 	read_arg2(patternlib);
 
 	if(!wsh->learnfile){
-		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
+		const char *path = wsh->learnlog
+			? wsh->learnlog : DEFAULT_LEARN_FILE;
+
+		wsh->learnfile = fopen(path, "a+");
+
+		if(!wsh->learnfile){
+			perror(path);
+			return 0;
+		}
 	}
 	fseek(wsh->learnfile, 0, SEEK_SET);
 
@@ -4035,41 +4068,113 @@ void *mymemset(void *s, int c, size_t n)
 #define mymemset memset
 #endif
 
-/**
-* Is p a NUL-terminated ASCII string that ends inside the 4096-byte window
-* starting at p's page (the window the caller verified with msync)?
-*
-* Never reads past that window. The previous unbounded strlen() walked off
-* the end of xalloc() buffers on 32-bit targets: xalloc() fills buffers with
-* their own address, which on 64-bit always contains 0x00 bytes (so the
-* "string" terminated quickly) but on 32-bit (e.g. 0x06f00ff0) may contain
-* none, so strlen() ran into the PROT_NONE guard page and wsh faulted inside
-* its own post-processing -- recorded as a bogus READ fault of the function
-* under test (e.g. any __*_chk returning its destination buffer).
-*/
-#ifdef HAS_ASAN
-ATTRIBUTE_NO_SANITIZE_ADDRESS
-#endif
-static int ret_is_page_string(const char *p)
-{
-	size_t room = 4096 - ((uintptr_t)p & 0xfff);
-	size_t len = 0;
 
-	while ((len < room) && p[len]) {
-		if (!isascii((unsigned char)p[len])) {
-			return 0;
-		}
-		len++;
-	}
-	if (len == room) {
-		return 0;	// no terminator before end of window: treat as pointer
-	}
+#define WSH_RET_STRING_MAX 4096
+
+/*
+ * Kernel-mediated memory read.
+ * Preserve errno for native-call instrumentation.
+ */
+static ssize_t wsh_safe_read(void *dst,
+                             const void *src,
+                             size_t len)
+{
+    int fd[2];
+    int saved_errno = errno;
+    ssize_t result = -1;
+    ssize_t n;
+    size_t done = 0;
+
+    if (len == 0)
+        return 0;
+
+    if (len > 512)
+        len = 512;
+
+    if (pipe(fd) != 0)
+        goto out;
+
+    do {
+        n = write(fd[1], src, len);
+    } while (n < 0 && errno == EINTR);
+
+    if (n <= 0)
+        goto close_pipe;
+
+    while (done < (size_t)n) {
+        ssize_t r = read(fd[0],
+                         (char *)dst + done,
+                         (size_t)n - done);
+
+        if (r < 0 && errno == EINTR)
+            continue;
+
+        if (r <= 0)
+            break;
+
+        done += (size_t)r;
+    }
+
+    if (done)
+        result = (ssize_t)done;
+
+close_pipe:
+    close(fd[0]);
+    close(fd[1]);
+
+out:
+    errno = saved_errno;
+    return result;
+}
+
+static int ret_copy_page_string(const void *ptr,
+                                char *buf,
+                                size_t capacity)
+{
+    uintptr_t addr = (uintptr_t)ptr;
+    long page_size = sysconf(_SC_PAGESIZE);
+    size_t room;
+    size_t done = 0;
+
+    if (!addr || addr == UINTPTR_MAX ||
+        page_size <= 0 || capacity == 0)
+        return 0;
+
+    room = (size_t)page_size -
+           addr % (size_t)page_size;
+
+    if (room > capacity)
+        room = capacity;
+
+    while (done < room) {
+        ssize_t n = wsh_safe_read(
+            buf + done,
+            (const void *)(addr + done),
+            room - done
+        );
+
+        if (n <= 0)
+            return 0;
+
+        for (size_t i = 0; i < (size_t)n; i++) {
+            unsigned char c = buf[done + i];
+
+            if (c == '\0') {
 #ifdef HAS_ASAN
-	if (len == 0) {
-		return 0;	// preserve previous ASAN behaviour: "" is not a string
-	}
+                if (done + i == 0)
+                    return 0;
 #endif
-	return 1;
+                return 1;
+            }
+
+            if (c > 0x7f)
+                return 0;
+        }
+
+        done += (size_t)n;
+    }
+
+    return 0;
 }
 
 /**
@@ -4097,9 +4202,9 @@ static int libcall(lua_State * L)
 	for (i = 0; i < 10; i++) {
 		if (lua_isnil(L, i + 1)) {
 			arg[i] = 0;
-		} else if (lua_isnumber(L, i + 1)) {
-			arg[i] = (unsigned long) lua_tonumber(L, i + 1);
-		} else if (lua_isstring(L, i + 1)) {
+		} else if (lua_type(L, i + 1) == LUA_TNUMBER) {
+			arg[i] = (unsigned long) lua_tointeger(L, i + 1);
+		} else if (lua_type(L, i + 1) == LUA_TSTRING) {
 			arg[i] = luaL_checkstring(L, i + 1);
 		} else if (lua_istable(L, i + 1)) {
 		} else if (lua_isfunction(L, i + 1)) {
@@ -4240,42 +4345,19 @@ static int libcall(lua_State * L)
 	/**
 	* Analyse return value
 	*/
-	if(ret == 0){
-		lua_pushinteger(L, ret);	// Push as a number
-		goto skipmsync;	
-	}
-	n = !msync((long int)ret & (long int)~0xfff, 4096, 0);
-	notascii = 0;
-	if (n) {
-		//      printf("mapped: %p (len:%u)\n", ret, n);
-		//      hexdump(ret, n);
 
-		// is it a string ? (bounded to the msync-verified page)
-		notascii = !ret_is_page_string(ret);
+    char retval_buf[WSH_RET_STRING_MAX];
 
-		if (!notascii) {
-			lua_pushstring(L, ret);	// Ascii : push string
-		} else {
-			lua_pushinteger(L, ret);// Push as a number
-		}
-	} else {
-		// L could be corrupt in case of stack overflow
-		n = !msync((long int)L & (long int)~0xfff, 4096, 0);
-		if(n) {
-			lua_pushinteger(L, ret);	// Push as a number
-		}else{
-			printf(" !! Corrupted stack : aborting...\n");
+    if (ret_copy_page_string(ret, retval_buf,
+                             sizeof(retval_buf))) {
+        lua_pushstring(L, retval_buf);
+    } else {
+        lua_pushinteger(L, (lua_Integer)(uintptr_t)ret);
+    }
 
-			/**
-			* Restore execution from known good point
-			*/
-			errno = ENOTRECOVERABLE; /*EFAULT;*/
-			longjmp(wsh->longjmp_ptr, 1);
-//			return 0;			// Stack corrupted
-		}
-	}
+    int retval_index = lua_absindex(L, -1);
 
-skipmsync:
+
 	if (callerrno) {
 		fprintf(stderr, "ERROR: %s (%u)\n", strerror(callerrno), callerrno);
 	}
@@ -4520,25 +4602,11 @@ skipmsync:
 	/**
 	* Push retval
 	*/
-	lua_pushstring(L, "retval");		/* push key */
-	if (n) {
-		// is it a string ? (bounded to the msync-verified page)
-		if ((ret != -1)&&(!msync((long unsigned int)ret &~0xfff,4096,0))){
-			if (!ret_is_page_string(ret)) {
-				notascii = 1;
-			}
-		}else{
-			notascii = 1;
-		}
-		if (!notascii) {
-			lua_pushstring(L, ret);	// Ascii : push string
-		} else {
-			lua_pushinteger(L, ret);	// Push as a number
-		}
-	} else {
-		lua_pushinteger(L, ret);	// Push as a number
-	}
-        lua_settable(L, -3);
+
+    lua_pushstring(L, "retval");
+    lua_pushvalue(L, retval_index);
+    lua_settable(L, -3);
+
 
 	/**
 	* Push libcall/libname
@@ -4892,10 +4960,14 @@ void parse_dyn(struct link_map *map)
 		case DT_DEBUG:
 		case DT_TEXTREL:
 		case DT_JMPREL:
+#ifdef DT_NUM
 		case DT_NUM:
+#endif
 		case DT_LOPROC:
 		case DT_HIPROC:
+#ifdef DT_PROCNUM
 		case DT_PROCNUM:
+#endif
 		case DT_VERSYM:
 		case DT_VERDEF:
 		case DT_VERDEFNUM:
@@ -4969,6 +5041,22 @@ void parse_dyn(struct link_map *map)
 #ifndef __GLIBC__
 static int sym_callback(struct dl_phdr_info *info, size_t size, void *data)
 {
+
+#ifdef __ANDROID__
+    /* Bionic's dynamic linker cannot be reopened as a DSO. */
+    if (info->dlpi_name) {
+        const char *name = strrchr(info->dlpi_name, '/');
+        name = name ? name + 1 : info->dlpi_name;
+
+        if (strcmp(name, "linker") == 0 ||
+            strcmp(name, "linker64") == 0 ||
+            strcmp(name, "[vdso]") == 0) {
+            fprintf(stderr, "DEBUG: skipping Android special ELF module: %s\n", name);
+            return 0;
+        }
+    }
+#endif
+
     const char *libname = info->dlpi_name;
     
     // Handle musl's behavior where main program has empty/short name

@@ -146,7 +146,7 @@ int main(int argc, char **argv)
 
 		default:
 			fprintf(stderr, "!! ERROR: unknown option : '%c'\n", c);
-			return NULL;
+			return 0;
 
 		}
 	}

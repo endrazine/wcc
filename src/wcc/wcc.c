@@ -92,8 +92,12 @@
 #define Elf_Addr    Elf64_Addr
 #define Elf_Sword   Elf64_Sxword
 #define Elf_Section Elf64_Half
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF64_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF64_ST_TYPE
+#endif
 #define Elf_Rel     Elf64_Rel
 #define Elf_Rela    Elf64_Rela
 #define ELF_R_SYM   ELF64_R_SYM
@@ -114,8 +118,12 @@
 #define Elf_Addr    Elf32_Addr
 #define Elf_Sword   Elf64_Sword
 #define Elf_Section Elf32_Half
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF32_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF32_ST_TYPE
+#endif
 #define Elf_Rel     Elf32_Rel
 #define Elf_Rela    Elf32_Rela
 #define ELF_R_SYM   ELF32_R_SYM
@@ -1909,9 +1917,11 @@ char *reloc_htype_x86_64(int thetype)
 		htype = "R_X86_64_PC8";
 		break;
 
+#ifdef R_X86_64_NUM
 	case R_X86_64_NUM:
 		htype = "R_X86_64_NUM";
 		break;
+#endif
 
 	default:
 		htype = "Unknown";
@@ -1974,9 +1984,11 @@ char *reloc_htype_x86_32(int thetype)
 		htype = "R_386_GOTPC";
 		break;
 
+#ifdef R_386_NUM
 	case R_386_NUM:
 		htype = "R_386_NUM";
 		break;
+#endif
 
 	default:
 		htype = "Unknown";

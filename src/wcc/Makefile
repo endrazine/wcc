@@ -43,8 +43,8 @@ WCC :=  ./wcc
 FILE := file
 
 all::
-	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty -lzstd -lelf -lcapstone
-#	$(CC) $(CFLAGS) -m32 -Wl,-rpath /home/jonathan/solution-exp/unlinking/awareness/self/wcc/src/wcc/lib32/  wcc.c -o wcc32 -lelf ./lib32/libbfd-2.24-system.so ./lib32/libcapstone.so.3
+	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty -lzstd -lelf $(ELF_EXTRA_LIBS) -lcapstone
+#	$(CC) $(CFLAGS) -m32 -Wl,-rpath /home/jonathan/solution-exp/unlinking/awareness/self/wcc/src/wcc/lib32/  wcc.c -o wcc32 -lelf $(ELF_EXTRA_LIBS) ./lib32/libbfd-2.24-system.so ./lib32/libcapstone.so.3
 
 	cp wcc ../../bin/  || :
 #	cp wcc32 ../../bin/

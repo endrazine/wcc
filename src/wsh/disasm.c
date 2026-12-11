@@ -1,3 +1,4 @@
+#include <inttypes.h>
 /**
 *
 * Witchcraft Compiler Collection
@@ -380,7 +381,7 @@ int disasm(lua_State *L)
 		lua_newtable(L);
 
 		for (size_t i = 0; i < count; i++) {
-			printf("  " GREEN "0x%lx:" NORMAL " %-12s %s\n", insn[i].address, insn[i].mnemonic, insn[i].op_str);
+			printf("  " GREEN "0x%" PRIx64 ":" NORMAL " %-12s %s\n", insn[i].address, insn[i].mnemonic, insn[i].op_str);
 
 			// Build Lua table entry
 			lua_pushinteger(L, i + 1);

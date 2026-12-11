@@ -50,8 +50,12 @@
 
 #include "loadblacklist.h"
 
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF64_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF64_ST_TYPE
+#endif
 
 #define MIN_MAP_SIZE 0xa00000
 
