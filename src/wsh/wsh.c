@@ -4288,7 +4288,7 @@ static int libcall(lua_State * L)
 		wsh_in_call = 1;
 		if (wsh->opt_verbose) {   /* --- DIAG: what are we really about to call, and is sp sane? --- */
 			Dl_info _di; void *_sp;
-			__asm__ volatile("mov %0, sp" : "=r"(_sp));
+			_sp = __builtin_frame_address(0);
 			if (dladdr((void *)f, &_di))
 				fprintf(stderr, "[libcall] f=%p sym=%s lib=%s sp=%p sp%%16=%lu\n",
 					(void *)f, _di.dli_sname ? _di.dli_sname : "?",
