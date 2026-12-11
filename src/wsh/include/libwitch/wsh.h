@@ -119,13 +119,25 @@
 
 #define HPERMSMAX 5
 
+#ifndef ELF32_ST_BIND
 #define ELF32_ST_BIND(val)              (((unsigned char) (val)) >> 4)
+#endif
+#ifndef ELF32_ST_TYPE
 #define ELF32_ST_TYPE(val)              ((val) & 0xf)
+#endif
+#ifndef ELF32_ST_INFO
 #define ELF32_ST_INFO(bind, type)       (((bind) << 4) + ((type) & 0xf))
+#endif
 
+#ifndef ELF64_ST_BIND
 #define ELF64_ST_BIND(val)              ELF32_ST_BIND (val)
+#endif
+#ifndef ELF64_ST_TYPE
 #define ELF64_ST_TYPE(val)              ELF32_ST_TYPE (val)
+#endif
+#ifndef ELF64_ST_INFO
 #define ELF64_ST_INFO(bind, type)       ELF32_ST_INFO ((bind), (type))
+#endif
 
 #define STB_LOCAL          0
 #define STB_GLOBAL         1

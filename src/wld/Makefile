@@ -20,7 +20,7 @@ CFLAGS ?= -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-par
 
 all::
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wld.c -o wld.o -c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) main.c wld.o -o wld -l:libbfd.a -lz -ldl -liberty
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) main.c wld.o -o wld -l:libbfd.a -lz -ldl -liberty $(BFD_EXTRA_LIBS)
 #	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) main.c wld.o -o wld32 -lbfd -m32
 
 	cp wld ../../bin/

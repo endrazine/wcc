@@ -180,8 +180,12 @@ void init_struct2c(lua_State * L);
 #define Elf_Addr    Elf64_Addr
 #define Elf_Sword   Elf64_Sxword
 #define Elf_Section Elf64_Half
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF64_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF64_ST_TYPE
+#endif
 #define Elf_Rel     Elf64_Rel
 #define Elf_Rela    Elf64_Rela
 #define ELF_R_SYM   ELF64_R_SYM
@@ -203,8 +207,12 @@ void init_struct2c(lua_State * L);
 #define Elf_Addr    Elf32_Addr
 #define Elf_Sword   Elf64_Sword
 #define Elf_Section Elf32_Half
+#ifndef ELF_ST_BIND
 #define ELF_ST_BIND ELF32_ST_BIND
+#endif
+#ifndef ELF_ST_TYPE
 #define ELF_ST_TYPE ELF32_ST_TYPE
+#endif
 #define Elf_Rel     Elf32_Rel
 #define Elf_Rela    Elf32_Rela
 #define ELF_R_SYM   ELF32_R_SYM
@@ -269,6 +277,13 @@ static unsigned int wsh_call_timeout = 3;
  *   MIPS          : instruction decode at faulting PC
  *   Other         : fault_addr == PC heuristic
  */
+
+__attribute__((constructor))
+static void _wsh_unbuffer_stdout(void)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);   /* adb shell pipe -> keep stdout unbuffered
+	                                       so reflected printf()/TAG output appears in real order */
+}
 
 #if defined(__i386__) || defined(__amd64__)
 
@@ -3405,11 +3420,10 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 	unsigned int i = 0;
 	unsigned int argn = 0;
 	symbols_t *s = 0;
-	unsigned long int pgmask = (unsigned long int)getpagesize() - 1;
 
 	if(!reason) { return 0; }		// No error
 	if(!faultaddr) { return 0; }		// No Address
-	if(faultaddr <= pgmask) { return 0; }	// Address in first page
+	if(faultaddr < 0x1000) { return 0; }	// Address in first page
 	if(faultaddr > 0xf000000000000000) { return 0; }	// Address out of userland
 	switch(reason){
 	case 1:	// read
@@ -3426,7 +3440,7 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 	}
 
 	for(i=1; i<=7; i++){
-		if((faultaddr & ~pgmask) == (arg[i] & ~pgmask)){ argn = i; }
+		if((faultaddr & ~0xfff) == (arg[i] & ~0xfff)){ argn = i; }
 	}
 
 #if defined(__s390x__)
@@ -3459,9 +3473,18 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 
 	s = public_symbol_from_addr(arg[0]);
 	if (!s) { s = symbol_from_addr(arg[0]); }
+	if (!s) { return 0; }
 
 	if(!wsh->learnfile){
-		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
+		const char *path = wsh->learnlog
+			? wsh->learnlog : DEFAULT_LEARN_FILE;
+
+		wsh->learnfile = fopen(path, "a+");
+
+		if(!wsh->learnfile){
+			perror(path);
+			return 0;
+		}
 	}
 
 	fprintf(wsh->learnfile, "TAG %s %s argument%u %s %ld\n", s->libname, s->symbol, argn, tag, offset);
@@ -3491,7 +3514,15 @@ int prototypes(lua_State * L)
 	read_arg3(patterntag);
 
 	if(!wsh->learnfile){
-		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
+		const char *path = wsh->learnlog
+			? wsh->learnlog : DEFAULT_LEARN_FILE;
+
+		wsh->learnfile = fopen(path, "a+");
+
+		if(!wsh->learnfile){
+			perror(path);
+			return 0;
+		}
 	}
 
 	fseek(wsh->learnfile, 0, SEEK_SET);
@@ -3670,7 +3701,15 @@ int prototypes_c(lua_State * L)
 	read_arg2(patternlib);
 
 	if(!wsh->learnfile){
-		wsh->learnfile = fopen( wsh->learnlog ? wsh->learnlog : DEFAULT_LEARN_FILE ,"a+");
+		const char *path = wsh->learnlog
+			? wsh->learnlog : DEFAULT_LEARN_FILE;
+
+		wsh->learnfile = fopen(path, "a+");
+
+		if(!wsh->learnfile){
+			perror(path);
+			return 0;
+		}
 	}
 	fseek(wsh->learnfile, 0, SEEK_SET);
 
@@ -4036,41 +4075,113 @@ void *mymemset(void *s, int c, size_t n)
 #define mymemset memset
 #endif
 
-/**
-* Is p a NUL-terminated ASCII string that ends inside the 4096-byte window
-* starting at p's page (the window the caller verified with msync)?
-*
-* Never reads past that window. The previous unbounded strlen() walked off
-* the end of xalloc() buffers on 32-bit targets: xalloc() fills buffers with
-* their own address, which on 64-bit always contains 0x00 bytes (so the
-* "string" terminated quickly) but on 32-bit (e.g. 0x06f00ff0) may contain
-* none, so strlen() ran into the PROT_NONE guard page and wsh faulted inside
-* its own post-processing -- recorded as a bogus READ fault of the function
-* under test (e.g. any __*_chk returning its destination buffer).
-*/
-#ifdef HAS_ASAN
-ATTRIBUTE_NO_SANITIZE_ADDRESS
-#endif
-static int ret_is_page_string(const char *p)
-{
-	size_t room = 4096 - ((uintptr_t)p & 0xfff);
-	size_t len = 0;
 
-	while ((len < room) && p[len]) {
-		if (!isascii((unsigned char)p[len])) {
-			return 0;
-		}
-		len++;
-	}
-	if (len == room) {
-		return 0;	// no terminator before end of window: treat as pointer
-	}
+#define WSH_RET_STRING_MAX 4096
+
+/*
+ * Kernel-mediated memory read.
+ * Preserve errno for native-call instrumentation.
+ */
+static ssize_t wsh_safe_read(void *dst,
+                             const void *src,
+                             size_t len)
+{
+    int fd[2];
+    int saved_errno = errno;
+    ssize_t result = -1;
+    ssize_t n;
+    size_t done = 0;
+
+    if (len == 0)
+        return 0;
+
+    if (len > 512)
+        len = 512;
+
+    if (pipe(fd) != 0)
+        goto out;
+
+    do {
+        n = write(fd[1], src, len);
+    } while (n < 0 && errno == EINTR);
+
+    if (n <= 0)
+        goto close_pipe;
+
+    while (done < (size_t)n) {
+        ssize_t r = read(fd[0],
+                         (char *)dst + done,
+                         (size_t)n - done);
+
+        if (r < 0 && errno == EINTR)
+            continue;
+
+        if (r <= 0)
+            break;
+
+        done += (size_t)r;
+    }
+
+    if (done)
+        result = (ssize_t)done;
+
+close_pipe:
+    close(fd[0]);
+    close(fd[1]);
+
+out:
+    errno = saved_errno;
+    return result;
+}
+
+static int ret_copy_page_string(const void *ptr,
+                                char *buf,
+                                size_t capacity)
+{
+    uintptr_t addr = (uintptr_t)ptr;
+    long page_size = sysconf(_SC_PAGESIZE);
+    size_t room;
+    size_t done = 0;
+
+    if (!addr || addr == UINTPTR_MAX ||
+        page_size <= 0 || capacity == 0)
+        return 0;
+
+    room = (size_t)page_size -
+           addr % (size_t)page_size;
+
+    if (room > capacity)
+        room = capacity;
+
+    while (done < room) {
+        ssize_t n = wsh_safe_read(
+            buf + done,
+            (const void *)(addr + done),
+            room - done
+        );
+
+        if (n <= 0)
+            return 0;
+
+        for (size_t i = 0; i < (size_t)n; i++) {
+            unsigned char c = buf[done + i];
+
+            if (c == '\0') {
 #ifdef HAS_ASAN
-	if (len == 0) {
-		return 0;	// preserve previous ASAN behaviour: "" is not a string
-	}
+                if (done + i == 0)
+                    return 0;
 #endif
-	return 1;
+                return 1;
+            }
+
+            if (c > 0x7f)
+                return 0;
+        }
+
+        done += (size_t)n;
+    }
+
+    return 0;
 }
 
 /**
@@ -4098,9 +4209,9 @@ static int libcall(lua_State * L)
 	for (i = 0; i < 10; i++) {
 		if (lua_isnil(L, i + 1)) {
 			arg[i] = 0;
-		} else if (lua_isnumber(L, i + 1)) {
-			arg[i] = (unsigned long) lua_tonumber(L, i + 1);
-		} else if (lua_isstring(L, i + 1)) {
+		} else if (lua_type(L, i + 1) == LUA_TNUMBER) {
+			arg[i] = (unsigned long) lua_tointeger(L, i + 1);
+		} else if (lua_type(L, i + 1) == LUA_TSTRING) {
 			arg[i] = luaL_checkstring(L, i + 1);
 		} else if (lua_istable(L, i + 1)) {
 		} else if (lua_isfunction(L, i + 1)) {
@@ -4175,6 +4286,18 @@ static int libcall(lua_State * L)
 		}
 
 		wsh_in_call = 1;
+		if (wsh->opt_verbose) {   /* --- DIAG: what are we really about to call, and is sp sane? --- */
+			Dl_info _di; void *_sp;
+			__asm__ volatile("mov %0, sp" : "=r"(_sp));
+			if (dladdr((void *)f, &_di))
+				fprintf(stderr, "[libcall] f=%p sym=%s lib=%s sp=%p sp%%16=%lu\n",
+					(void *)f, _di.dli_sname ? _di.dli_sname : "?",
+					_di.dli_fname ? _di.dli_fname : "?", _sp, (unsigned long)_sp & 15);
+			else
+				fprintf(stderr, "[libcall] f=%p dladdr-FAIL sp=%p sp%%16=%lu\n",
+					(void *)f, _sp, (unsigned long)_sp & 15);
+			fflush(stderr);
+		}
 		ret = f(arg[1], arg[2], arg[3], arg[4], arg[5], arg[6], arg[7], arg[8]);
 		wsh_in_call = 0;
 
@@ -4241,43 +4364,20 @@ static int libcall(lua_State * L)
 	/**
 	* Analyse return value
 	*/
-	if(ret == 0){
-		lua_pushinteger(L, ret);	// Push as a number
-		goto skipmsync;	
-	}
-	n = !msync((long int)ret & (long int)~0xfff, 4096, 0);
-	notascii = 0;
-	if (n) {
-		//      printf("mapped: %p (len:%u)\n", ret, n);
-		//      hexdump(ret, n);
 
-		// is it a string ? (bounded to the msync-verified page)
-		notascii = !ret_is_page_string(ret);
+    char retval_buf[WSH_RET_STRING_MAX];
 
-		if (!notascii) {
-			lua_pushstring(L, ret);	// Ascii : push string
-		} else {
-			lua_pushinteger(L, ret);// Push as a number
-		}
-	} else {
-		// L could be corrupt in case of stack overflow
-		n = !msync((long int)L & (long int)~0xfff, 4096, 0);
-		if(n) {
-			lua_pushinteger(L, ret);	// Push as a number
-		}else{
-			printf(" !! Corrupted stack : aborting...\n");
+    if (ret_copy_page_string(ret, retval_buf,
+                             sizeof(retval_buf))) {
+        lua_pushstring(L, retval_buf);
+    } else {
+        lua_pushinteger(L, (lua_Integer)(uintptr_t)ret);
+    }
 
-			/**
-			* Restore execution from known good point
-			*/
-			errno = ENOTRECOVERABLE; /*EFAULT;*/
-			longjmp(wsh->longjmp_ptr, 1);
-//			return 0;			// Stack corrupted
-		}
-	}
+    int retval_index = lua_absindex(L, -1);
 
-skipmsync:
-	if (callerrno) {
+
+	if (callerrno && !wsh->reason) {
 		fprintf(stderr, "ERROR: %s (%u)\n", strerror(callerrno), callerrno);
 	}
 
@@ -4521,25 +4621,11 @@ skipmsync:
 	/**
 	* Push retval
 	*/
-	lua_pushstring(L, "retval");		/* push key */
-	if (n) {
-		// is it a string ? (bounded to the msync-verified page)
-		if ((ret != -1)&&(!msync((long unsigned int)ret &~0xfff,4096,0))){
-			if (!ret_is_page_string(ret)) {
-				notascii = 1;
-			}
-		}else{
-			notascii = 1;
-		}
-		if (!notascii) {
-			lua_pushstring(L, ret);	// Ascii : push string
-		} else {
-			lua_pushinteger(L, ret);	// Push as a number
-		}
-	} else {
-		lua_pushinteger(L, ret);	// Push as a number
-	}
-        lua_settable(L, -3);
+
+    lua_pushstring(L, "retval");
+    lua_pushvalue(L, retval_index);
+    lua_settable(L, -3);
+
 
 	/**
 	* Push libcall/libname
@@ -4745,17 +4831,12 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
         printf("    * scan_syms: %s, nsym=%u, sz=%lu\n", libname, nsym, sz);
     }
 
-    /*
-     * Both glibc and musl now loop over the exact symbol count the caller
-     * derived (parse_dyn via .dynsym->.dynstr adjacency; sym_callback via the
-     * hash tables). The old glibc path gated every iteration on
-     * msync(sym & ~0xfff, 4096, 0), which hard-codes a 4 KB page and length:
-     * on hosts with larger pages (sparc64 = 8 KB) msync returns EINVAL
-     * whenever sym's 4 KB-aligned base is not also page-aligned, so the loop
-     * is skipped entirely and 0 symbols import from that library (e.g. libc,
-     * leaving malloc() unbound). The st_name >= sz guard below backstops nsym.
-     */
-    for (cnt = 0; cnt < nsym && sym; cnt++, sym++) {
+#ifdef __GLIBC__
+    while ((sym)&&(!msync((long unsigned int)sym &~0xfff,4096,0))) {
+#else
+    // FIXED: Use the provided nsym parameter properly
+    for (unsigned int cnt = 0; cnt < nsym && sym; cnt++, sym++) {
+#endif
         func = 0;
         if (sym->st_name >= sz) {
             if (wsh->opt_verbose) {
@@ -4836,7 +4917,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 free(luacmd);
                 scan_symbol(demangled, libname, ELF_ST_BIND(sym->st_info));
             } else {
-                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync((void *)(address & ~((unsigned long)getpagesize() - 1)), getpagesize(), 0) == 0)) {
+                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync(address &~0xfff,4096,0) == 0)) {
                     lua_pushlstring(wsh->L, (char *) address, sym->st_size);
                     lua_setglobal(wsh->L, symname);
                 }
@@ -4844,6 +4925,11 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
         }
 
         free(demangled);
+        
+#ifdef __GLIBC__
+        cnt++;
+        sym++;
+#endif
     }
     
     if (wsh->opt_verbose) {
@@ -4893,10 +4979,14 @@ void parse_dyn(struct link_map *map)
 		case DT_DEBUG:
 		case DT_TEXTREL:
 		case DT_JMPREL:
+#ifdef DT_NUM
 		case DT_NUM:
+#endif
 		case DT_LOPROC:
 		case DT_HIPROC:
+#ifdef DT_PROCNUM
 		case DT_PROCNUM:
+#endif
 		case DT_VERSYM:
 		case DT_VERDEF:
 		case DT_VERDEFNUM:
@@ -4953,8 +5043,7 @@ void parse_dyn(struct link_map *map)
 	 * to low, unmapped addresses. Detect this via msync and add the
 	 * library's load bias (l_addr) to get the runtime address.
 	 */
-	unsigned long pgsz = (unsigned long)getpagesize();
-	if (dynsym && msync((void *)((unsigned long)dynsym & ~(pgsz - 1)), pgsz, 0) != 0) {
+	if (dynsym && msync((unsigned long)dynsym & ~0xfff, 4096, 0) != 0) {
 		if (wsh->opt_verbose) {
 			printf("    * parse_dyn: dynsym %p not mapped, adding l_addr=0x%lx\n",
 			       (void*)dynsym, (unsigned long)map->l_addr);
@@ -4965,25 +5054,28 @@ void parse_dyn(struct link_map *map)
 		}
 	}
 
-	/*
-	 * Derive the symbol count from the .dynsym -> .dynstr adjacency: the
-	 * string table immediately follows the symbol table in a normal ELF,
-	 * and parse_dyn has no DT_ tag that gives the count. Without this,
-	 * nsym stays 0 and scan_syms' `cnt < nsym` loop imports nothing from
-	 * the in-memory .dynsym on glibc, so libc functions such as malloc
-	 * never get bound. dynsym/dynstr are already in the same (possibly
-	 * l_addr-adjusted) address space here, so the subtraction is valid.
-	 */
-	unsigned int nsym = 0;
-	if (dynstr && dynsym && (char *)dynstr > (char *)dynsym) {
-		nsym = (unsigned int)(((char *)dynstr - (char *)dynsym) / sizeof(Elf_Sym));
-	}
-	scan_syms(dynstr, dynsym, dynstrsz, map->l_name, nsym);
+	scan_syms(dynstr, dynsym, dynstrsz, map->l_name, 0);
 }
 
 #ifndef __GLIBC__
 static int sym_callback(struct dl_phdr_info *info, size_t size, void *data)
 {
+
+#ifdef __ANDROID__
+    /* Bionic's dynamic linker cannot be reopened as a DSO. */
+    if (info->dlpi_name) {
+        const char *name = strrchr(info->dlpi_name, '/');
+        name = name ? name + 1 : info->dlpi_name;
+
+        if (strcmp(name, "linker") == 0 ||
+            strcmp(name, "linker64") == 0 ||
+            strcmp(name, "[vdso]") == 0) {
+            fprintf(stderr, "DEBUG: skipping Android special ELF module: %s\n", name);
+            return 0;
+        }
+    }
+#endif
+
     const char *libname = info->dlpi_name;
     
     // Handle musl's behavior where main program has empty/short name
@@ -6559,6 +6651,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	// The call under test is over: stop its timeout so a slow fault report
 	// (backtrace on a slow CPU) cannot be cut short by SIGALRM, which would
 	// leave wsh->in_fault set and misroute the next fault.
+	sig_atomic_t was_in_call = wsh_in_call;	/* snapshot before clearing */
 	wsh_in_call = 0;
 	alarm(0);
 
@@ -6665,12 +6758,12 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		wsh->firsterrno = errno;
 	}			// Save first errno as firsterrno (treated separately)
 
-	if ((wsh->totsignals == 0) || (wsh->opt_verbose)) {
-		fprintf(stderr, "\n%s[%s]\t%s\t%p" BLUE "        (%s)\n" NORMAL, accesscolor, signame, hfault, (void *)get_fault_addr(s, u), sicode);
+	if (((wsh->totsignals == 0) && !was_in_call) || (wsh->opt_verbose)) {
+		fprintf(stderr, "\n%s[%s]\t%s\t%p  pc=%p" BLUE "  (%s)\n" NORMAL, accesscolor, signame, hfault, (void *)get_fault_addr(s, u), (void *)get_fault_pc(u), sicode);
 
 		{
 			uintptr_t _pc = get_fault_pc(u);
-			if ((fault != FAULT_EXEC) && (fault != FAULT_UNKNOWN) && _pc && !msync((void *)(_pc & ~0xfffUL), getpagesize(), 0)) {
+			if (!was_in_call && (fault != FAULT_EXEC) && (fault != FAULT_UNKNOWN) && _pc && !msync((void *)(_pc & ~0xfffUL), getpagesize(), 0)) {
 				print_backtrace();
 			}
 		}
@@ -6699,7 +6792,7 @@ int set_sighandlers(void)
 {
 	struct sigaction sa;
 
-	sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER | SA_ONSTACK;
 	sigemptyset(&sa.sa_mask);
 	sa.sa_sigaction = sighandler;
 
@@ -7607,7 +7700,7 @@ int ralloc(lua_State * L)
 	mymemset(ptr, poison ? poison : default_poison + global_xalloc, sz);	// map with default poison bytes
 	global_xalloc++;
 
-	mymemset(ptr,poison, size % getpagesize());
+	mymemset(ptr,poison, size % 4096);
 
 	mprotect(ptr, sz, PROT_READ);
 
@@ -7643,11 +7736,11 @@ int xalloc(lua_State * L)
 	read_arg2(poison);
 	read_arg3(perms);
 
-	size = size % getpagesize();
+	size = size % 4096;
 
 	sz = getpagesize()*3;
 
-	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER-getpagesize();
+	baseaddr = (default_poison + global_xalloc)*XALLOC_ADDR_MULTIPLIER-0x1000;
 	ptr = mmap(baseaddr, sz, PROT_WRITE|PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 
 	if(ptr == MAP_FAILED){
@@ -7697,7 +7790,7 @@ void xfree(lua_State * L)
 	sz = 3*getpagesize();
 	read_arg1(ptr);
 
-	trueptr = (void *)(((unsigned long int)ptr & ~((unsigned long int)getpagesize() - 1)) - getpagesize());
+	trueptr = ((unsigned long int)ptr & ~0xfff)-0x1000;
 	mprotect(trueptr, sz, PROT_EXEC | PROT_READ | PROT_WRITE);
 	memset(trueptr, 0x00, sz);
 	munmap(trueptr, sz);

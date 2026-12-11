@@ -41,6 +41,9 @@ wsh_t *wsh;
 */
 int main(int argc, char **argv, char **envp)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);   /* stdout is a pipe under adb shell -> force unbuffered
+	                                       so the prompt and output appear in real order */
+
 	wsh_init();
 	wsh_getopt(argc, argv);
 	wsh_loadlibs();

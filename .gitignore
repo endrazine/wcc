@@ -52,3 +52,8 @@ trace.txt
 /src/wsh/libwitch.a
 /src/wsh/*.o
 /src/wsh/rust_demangle_stub.c
+bin32/
+*.before-log-fix
+*.o
+*.a
+src/wsh/wsh
