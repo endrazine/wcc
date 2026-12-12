@@ -57,6 +57,25 @@
 #define ELF_ST_TYPE ELF64_ST_TYPE
 #endif
 
+/* x86-64 relocation types: in glibc/FreeBSD <elf.h> but not OpenBSD's generic
+ * <sys/exec_elf.h> (they live in a machine header there). Fixed AMD64 psABI
+ * values; #ifndef so this is a no-op where the system already defines them. */
+#ifndef R_X86_64_64
+#define R_X86_64_64        1
+#endif
+#ifndef R_X86_64_COPY
+#define R_X86_64_COPY      5
+#endif
+#ifndef R_X86_64_GLOB_DAT
+#define R_X86_64_GLOB_DAT  6
+#endif
+#ifndef R_X86_64_JUMP_SLOT
+#define R_X86_64_JUMP_SLOT 7
+#endif
+#ifndef R_X86_64_RELATIVE
+#define R_X86_64_RELATIVE  8
+#endif
+
 #define MIN_MAP_SIZE 0xa00000
 
 #ifdef __amd64__
