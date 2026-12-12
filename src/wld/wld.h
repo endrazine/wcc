@@ -28,6 +28,23 @@
 *
 */
 
+/* GNU symbol-versioning + flags ELF constants: present in glibc/FreeBSD
+ * <elf.h> but absent from OpenBSD <sys/exec_elf.h>. wld parses ELF objects
+ * from any OS, so define the fixed System V gABI values when the system
+ * headers do not (no-ops where already defined). */
+#ifndef SHT_GNU_versym
+#define SHT_GNU_versym 0x6fffffff
+#endif
+#ifndef DT_VERNEED
+#define DT_VERNEED     0x6ffffffe
+#endif
+#ifndef DT_VERNEEDNUM
+#define DT_VERNEEDNUM  0x6fffffff
+#endif
+#ifndef DT_FLAGS_1
+#define DT_FLAGS_1     0x6ffffffb
+#endif
+
 #ifdef __LP64__ // Generic 64b
 #define Elf_Dyn  Elf64_Dyn
 #define Elf_Ehdr Elf64_Ehdr
