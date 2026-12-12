@@ -41,6 +41,10 @@ MATHLIB := ./openlibm/libopenlibm.a
 NEED_OPENLIBM := 1
 endif
 
+# libdl: a separate library on Linux (glibc <2.34) and FreeBSD, but folded
+# into libc on OpenBSD (which ships no -ldl). Probe for it, like MATHLIB.
+DL := $(shell printf 'int main(void){return 0;}\n' > .wsh_dltest.c; if $(CC) .wsh_dltest.c -ldl -o .wsh_dltest.bin >/dev/null 2>&1; then echo -ldl; fi; rm -f .wsh_dltest.c .wsh_dltest.bin)
+
 OBJLIB := ./lua/src/liblua.a $(MATHLIB) $(RUST_OBJ)
 
 CFLAGS := -rdynamic -W -Wall -Wextra -O0 -ggdb -g3 -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-int-conversion -I./include -rdynamic -I../../include/ -I./lua/src -Wl,-E -Wl,-z,now
@@ -74,8 +78,8 @@ all::
 	ar cr libwitch.a wsh.o helper.o linenoise.o
 	$(CC) $(CFLAGS) elfloader64.c -o elfloader64.o -c
 	$(CC) $(CFLAGS) disasm.c -o disasm.o -c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh $(WLINK) $(IBERTY) $(OBJLIB) -ldl -lcapstone
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh-`uname -m` $(WLINK) $(IBERTY) -lcapstone $(OBJLIB) -ldl -Wl,-rpath=/tmp/wsh/`uname -m`/,-rpath=/tmp/wsh/,-rpath=.
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh $(WLINK) $(IBERTY) $(OBJLIB) $(DL) -lcapstone
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh-`uname -m` $(WLINK) $(IBERTY) -lcapstone $(OBJLIB) $(DL) -Wl,-rpath=/tmp/wsh/`uname -m`/,-rpath=/tmp/wsh/,-rpath=.
 	cp wsh libwsh.so
 ifeq ($(unameS),Linux)
 	../wld/wld -l libwsh.so
