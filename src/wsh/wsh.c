@@ -364,30 +364,16 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 #elif defined(__OpenBSD__) && (defined(__amd64__) || defined(__i386__))
 
 /*
- * OpenBSD x86. OpenBSD ships no <ucontext.h>; it aliases ucontext_t to
- * struct sigcontext (<signal.h>), which is exactly the context the SA_SIGINFO
- * handler receives. Named fields: sc_err (page-fault error code, same x86
- * semantics -- bit 1 = write, bit 4 = instruction fetch) and sc_rip/sc_eip
- * (PC). As on Linux/FreeBSD x86 the error code classifies the fault with no
- * instruction decode; the faulting address comes from si_addr.
+ * OpenBSD x86. Unlike Linux (gregs[REG_ERR]) and FreeBSD (mc_err), OpenBSD's
+ * sendsig() does NOT copy the page-fault error code into the signal context
+ * (sc_err / sc_trapno are left unset), so the x86 error-code shortcut is
+ * unavailable here. We classify instead by decoding the faulting instruction
+ * at sc_rip with capstone and reading the access type of the memory operand
+ * that actually faulted -- the instruction-decode strategy wsh already uses on
+ * non-x86 architectures. OpenBSD aliases ucontext_t to struct sigcontext (it
+ * ships no <ucontext.h>), so sc_rip / GPRs are reached directly.
  */
-static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
-{
-	unsigned long err = (unsigned long)u->sc_err;
-	(void)signal;
-
-	if (err & (1UL << 4))
-		return FAULT_EXEC;
-	if (err & (1UL << 1))
-		return FAULT_WRITE;
-#if defined(__amd64__)
-	if (s->si_addr == (void *)u->sc_rip)
-#else
-	if (s->si_addr == (void *)(uintptr_t)u->sc_eip)
-#endif
-		return FAULT_EXEC;
-	return FAULT_READ;
-}
+#include <capstone/capstone.h>
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
@@ -396,6 +382,110 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 #else
 	return (uintptr_t)(uintptr_t)u->sc_eip;
 #endif
+}
+
+/* Value of an x86 GPR (as named in capstone) from the OpenBSD sigcontext, used
+ * to recompute a memory operand's effective address. */
+static inline unsigned long obsd_regval(ucontext_t *u, x86_reg r)
+{
+	switch (r) {
+#if defined(__amd64__)
+	case X86_REG_RIP: return (unsigned long)u->sc_rip;
+	case X86_REG_RAX: return (unsigned long)u->sc_rax;
+	case X86_REG_RBX: return (unsigned long)u->sc_rbx;
+	case X86_REG_RCX: return (unsigned long)u->sc_rcx;
+	case X86_REG_RDX: return (unsigned long)u->sc_rdx;
+	case X86_REG_RSI: return (unsigned long)u->sc_rsi;
+	case X86_REG_RDI: return (unsigned long)u->sc_rdi;
+	case X86_REG_RBP: return (unsigned long)u->sc_rbp;
+	case X86_REG_RSP: return (unsigned long)u->sc_rsp;
+	case X86_REG_R8:  return (unsigned long)u->sc_r8;
+	case X86_REG_R9:  return (unsigned long)u->sc_r9;
+	case X86_REG_R10: return (unsigned long)u->sc_r10;
+	case X86_REG_R11: return (unsigned long)u->sc_r11;
+	case X86_REG_R12: return (unsigned long)u->sc_r12;
+	case X86_REG_R13: return (unsigned long)u->sc_r13;
+	case X86_REG_R14: return (unsigned long)u->sc_r14;
+	case X86_REG_R15: return (unsigned long)u->sc_r15;
+#else
+	case X86_REG_EIP: return (unsigned long)u->sc_eip;
+	case X86_REG_EAX: return (unsigned long)u->sc_eax;
+	case X86_REG_EBX: return (unsigned long)u->sc_ebx;
+	case X86_REG_ECX: return (unsigned long)u->sc_ecx;
+	case X86_REG_EDX: return (unsigned long)u->sc_edx;
+	case X86_REG_ESI: return (unsigned long)u->sc_esi;
+	case X86_REG_EDI: return (unsigned long)u->sc_edi;
+	case X86_REG_EBP: return (unsigned long)u->sc_ebp;
+	case X86_REG_ESP: return (unsigned long)u->sc_esp;
+#endif
+	default: return 0;
+	}
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	/* capstone opened once, on the first fault -- which happens inside the
+	 * tested libc function, never inside malloc -- so the single cs_open()
+	 * allocation is safe in signal context; later faults reuse the handle via
+	 * cs_disasm_iter(), which allocates nothing. */
+	static csh handle = 0;
+	static cs_insn *insn = NULL;
+	uintptr_t pc = get_fault_pc(u);
+	uintptr_t fault = (uintptr_t)s->si_addr;
+	const uint8_t *code;
+	size_t left = 15;
+	uint64_t a = pc;
+	unsigned int ret = FAULT_READ;
+	int i, any_write = 0, any_read = 0;
+
+	(void)signal;
+
+	/* Instruction-fetch fault: the faulting address is the (unmapped) PC
+	 * itself, so the opcode cannot be read there -- decide by si_addr == pc. */
+	if (fault == pc)
+		return FAULT_EXEC;
+
+	if (!handle) {
+#if defined(__amd64__)
+		if (cs_open(CS_ARCH_X86, CS_MODE_64, &handle) != CS_ERR_OK)
+			return FAULT_READ;
+#else
+		if (cs_open(CS_ARCH_X86, CS_MODE_32, &handle) != CS_ERR_OK)
+			return FAULT_READ;
+#endif
+		cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
+		insn = cs_malloc(handle);
+	}
+	if (!insn)
+		return FAULT_READ;
+
+	code = (const uint8_t *)pc;
+	if (cs_disasm_iter(handle, &code, &left, &a, insn) && insn->detail) {
+		cs_x86 *x = &insn->detail->x86;
+		for (i = 0; i < x->op_count; i++) {
+			cs_x86_op *op = &x->operands[i];
+			unsigned long ea;
+			if (op->type != X86_OP_MEM)
+				continue;
+			if (op->access & CS_AC_WRITE) any_write = 1;
+			if (op->access & CS_AC_READ)  any_read  = 1;
+			ea  = obsd_regval(u, op->mem.base);
+			if (op->mem.index != X86_REG_INVALID)
+				ea += obsd_regval(u, op->mem.index) * (unsigned long)op->mem.scale;
+			ea += (unsigned long)op->mem.disp;
+			/* The operand whose effective address lands on the faulting page
+			 * is the one that faulted -- its access type is the answer. This
+			 * disambiguates two-memory-operand ops (e.g. rep movs: src read +
+			 * dst write). */
+			if ((ea & ~0xfffUL) == (fault & ~0xfffUL))
+				return (op->access & CS_AC_WRITE) ? FAULT_WRITE : FAULT_READ;
+		}
+		/* No operand EA matched (unusual): fall back to the operands' access
+		 * bits -- a store instruction is a write, otherwise a read. */
+		if (any_write) ret = FAULT_WRITE;
+		else if (any_read) ret = FAULT_READ;
+	}
+	return ret;
 }
 
 #elif defined(__i386__) || defined(__amd64__)
