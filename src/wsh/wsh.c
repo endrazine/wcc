@@ -336,6 +336,43 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 #endif
 }
 
+#elif defined(__OpenBSD__) && (defined(__amd64__) || defined(__i386__))
+
+/*
+ * OpenBSD x86. OpenBSD ships no <ucontext.h>; it aliases ucontext_t to
+ * struct sigcontext (<signal.h>), which is exactly the context the SA_SIGINFO
+ * handler receives. Named fields: sc_err (page-fault error code, same x86
+ * semantics -- bit 1 = write, bit 4 = instruction fetch) and sc_rip/sc_eip
+ * (PC). As on Linux/FreeBSD x86 the error code classifies the fault with no
+ * instruction decode; the faulting address comes from si_addr.
+ */
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	unsigned long err = (unsigned long)u->sc_err;
+	(void)signal;
+
+	if (err & (1UL << 4))
+		return FAULT_EXEC;
+	if (err & (1UL << 1))
+		return FAULT_WRITE;
+#if defined(__amd64__)
+	if (s->si_addr == (void *)u->sc_rip)
+#else
+	if (s->si_addr == (void *)(uintptr_t)u->sc_eip)
+#endif
+		return FAULT_EXEC;
+	return FAULT_READ;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+#if defined(__amd64__)
+	return (uintptr_t)u->sc_rip;
+#else
+	return (uintptr_t)(uintptr_t)u->sc_eip;
+#endif
+}
+
 #elif defined(__i386__) || defined(__amd64__)
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)

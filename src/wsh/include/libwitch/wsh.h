@@ -53,7 +53,9 @@
 #include <malloc.h>		/* only needed for glibc mallopt(); absent on FreeBSD */
 #endif
 #include <sys/mman.h>
-#include <ucontext.h>
+#ifndef __OpenBSD__
+#include <ucontext.h>	/* OpenBSD ships none; it aliases ucontext_t=sigcontext in <signal.h> */
+#endif
 #include <ctype.h>
 #include <pthread.h>
 #include <sys/resource.h>
