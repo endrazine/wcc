@@ -188,6 +188,31 @@ void init_struct2c(lua_State * L);
 #endif
 #endif
 
+/* GNU/System V symbol-type and symbol-versioning ELF constants: present in
+ * glibc/FreeBSD <elf.h> but absent from OpenBSD <sys/exec_elf.h>. Define the
+ * fixed gABI values when the system headers do not (no-ops elsewhere). */
+#ifndef STT_GNU_IFUNC
+#define STT_GNU_IFUNC 10
+#endif
+#ifndef STT_NUM
+#define STT_NUM       7
+#endif
+#ifndef DT_VERSYM
+#define DT_VERSYM     0x6ffffff0
+#endif
+#ifndef DT_VERDEF
+#define DT_VERDEF     0x6ffffffc
+#endif
+#ifndef DT_VERDEFNUM
+#define DT_VERDEFNUM  0x6ffffffd
+#endif
+#ifndef DT_VERNEED
+#define DT_VERNEED    0x6ffffffe
+#endif
+#ifndef DT_VERNEEDNUM
+#define DT_VERNEEDNUM 0x6fffffff
+#endif
+
 #ifdef __LP64__ // Generic 64b
 #define Elf_Ehdr    Elf64_Ehdr
 #define Elf_Shdr    Elf64_Shdr
@@ -3991,7 +4016,13 @@ int lsyscall(lua_State * L)
 	}
 
 	errno = 0;
+#ifdef __OpenBSD__
+	/* OpenBSD removed the libc syscall(2) wrapper (msyscall/pledge hardening);
+	 * the raw-syscall binding is unavailable there. */
+	ret = -1; errno = ENOSYS;
+#else
 	ret = syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+#endif
 	e = errno;
 
 	lua_pushinteger(L, ret);
@@ -5167,7 +5198,7 @@ void parse_dyn(struct link_map *map)
 #endif
 		case DT_LOPROC:
 		case DT_HIPROC:
-#ifdef DT_PROCNUM
+#if defined(DT_PROCNUM) && DT_PROCNUM != DT_NULL
 		case DT_PROCNUM:
 #endif
 		case DT_VERSYM:
@@ -5950,6 +5981,7 @@ inline void set_trace_flag(void)
 */
 void affinity(int procnum)
 {
+#if defined(__linux__) || defined(__FreeBSD__)
 	cpu_set_t set;
 
 	CPU_ZERO(&set);
@@ -5958,6 +5990,9 @@ void affinity(int procnum)
         if (sched_setaffinity(getpid(), sizeof(set), &set) == -1){
 		fprintf(stderr, "ERROR: sched_setaffinity(%u): %s\n", procnum, strerror(errno));
 	}
+#else
+	(void)procnum;		/* no portable CPU-affinity API (e.g. OpenBSD) */
+#endif
 }
 
 /**
@@ -10708,7 +10743,9 @@ static int kcontext(lua_State * L)
 		static const struct { int r; const char *k; } rl[] = {
 			{ RLIMIT_NOFILE, "nofile" },
 			{ RLIMIT_STACK,  "stack"  },
+#ifdef RLIMIT_AS
 			{ RLIMIT_AS,     "as"     },
+#endif
 			{ RLIMIT_CORE,   "core"   },
 			{ RLIMIT_CPU,    "cpu"    },
 			{ -1, 0 }
