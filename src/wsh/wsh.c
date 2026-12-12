@@ -325,11 +325,13 @@ static void _wsh_unbuffer_stdout(void)
 	                                       so reflected printf()/TAG output appears in real order */
 }
 
-#if defined(__FreeBSD__) && (defined(__amd64__) || defined(__i386__))
+#if (defined(__FreeBSD__) || defined(__DragonFly__)) && (defined(__amd64__) || defined(__i386__))
 
 /*
- * FreeBSD x86. The SA_SIGINFO handler receives a ucontext_t whose uc_mcontext
- * is FreeBSD's mcontext_t -- named fields (mc_err/mc_rip), not glibc gregs[].
+ * FreeBSD / DragonFly x86. The SA_SIGINFO handler receives a ucontext_t whose
+ * uc_mcontext is the BSD mcontext_t -- named fields (mc_err/mc_rip), not glibc
+ * gregs[]. DragonFly shares FreeBSD's amd64 mcontext layout and its sendsig()
+ * bulk-copies the trapframe (tf_err -> mc_err), so the error code is present.
  * As on Linux x86 the CPU hands us the page-fault error code in mc_err
  * (bit 1 = write, bit 4 = instruction fetch), so no instruction decode is
  * needed; the faulting data address comes from si_addr (get_fault_addr).
