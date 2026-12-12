@@ -36,7 +36,15 @@
 #include <unistd.h>
 #include <limits.h>
 #include <errno.h>
-#include <libelf.h>
+/* libelf.h is unused here (wsh parses ELF manually via Elf64_* casts); it is
+ * absent from DragonFly base. Include it only where it exists. */
+#if defined(__has_include)
+#  if __has_include(<libelf.h>)
+#    include <libelf.h>
+#  endif
+#else
+#  include <libelf.h>
+#endif
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <fcntl.h>
