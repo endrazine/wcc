@@ -4917,7 +4917,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
     }
 
 #ifdef __GLIBC__
-    while ((sym)&&(!msync((long unsigned int)sym &~0xfff,4096,0))) {
+    while ((sym)&&(!msync((void *)((unsigned long)sym & ~((unsigned long)getpagesize()-1)), getpagesize(), 0))) {
 #else
     // FIXED: Use the provided nsym parameter properly
     for (unsigned int cnt = 0; cnt < nsym && sym; cnt++, sym++) {
@@ -5002,7 +5002,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 free(luacmd);
                 scan_symbol(demangled, libname, ELF_ST_BIND(sym->st_info));
             } else {
-                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync(address &~0xfff,4096,0) == 0)) {
+                if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync((void *)(address & ~((unsigned long)getpagesize()-1)), getpagesize(), 0) == 0)) {
                     lua_pushlstring(wsh->L, (char *) address, sym->st_size);
                     lua_setglobal(wsh->L, symname);
                 }
@@ -5128,7 +5128,7 @@ void parse_dyn(struct link_map *map)
 	 * to low, unmapped addresses. Detect this via msync and add the
 	 * library's load bias (l_addr) to get the runtime address.
 	 */
-	if (dynsym && msync((unsigned long)dynsym & ~0xfff, 4096, 0) != 0) {
+	if (dynsym && msync((void *)((unsigned long)dynsym & ~((unsigned long)getpagesize()-1)), getpagesize(), 0) != 0) {
 		if (wsh->opt_verbose) {
 			printf("    * parse_dyn: dynsym %p not mapped, adding l_addr=0x%lx\n",
 			       (void*)dynsym, (unsigned long)map->l_addr);
