@@ -161,7 +161,17 @@ void init_struct2c(lua_State * L);
 
 
 #ifndef __amd64__
+#if defined(__i386__)
+/* i386: the instruction pointer is gregs[REG_EIP] (index 14). gregs[16] is
+ * REG_EFL (flags), so the x86_64 value 16 yields a garbage PC on 32-bit. */
+#  ifdef REG_EIP
+#    define REG_RIP REG_EIP
+#  else
+#    define REG_RIP 14
+#  endif
+#else
 #define REG_RIP    16
+#endif
 #endif
 
 #if defined(__i386__) || defined(__amd64__)
