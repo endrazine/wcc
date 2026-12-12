@@ -31,6 +31,10 @@
 
 #include <libwitch/wsh.h>
 
+/* POSIX environment pointer: glibc declares it in <unistd.h> under _GNU_SOURCE,
+ * but FreeBSD/other libcs do not export it from any header -- declare it here. */
+extern char **environ;
+
 /**
 * Main wsh context
 */

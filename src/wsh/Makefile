@@ -19,6 +19,19 @@ RUST_OBJ  := rust_demangle_stub.o
 RUST_PREP := printf '__attribute__((weak)) char *rust_demangle(const char *s){ extern char *strdup(const char*); return s ? strdup(s) : (char*)0; }\n' > rust_demangle_stub.c && $(CC) $(CFLAGS) -c rust_demangle_stub.c -o rust_demangle_stub.o
 endif
 
+# libiberty (binutils) provides cplus_demangle() for C++ symbol prettification.
+# It ships with binutils-dev on Linux but is absent from *BSD / Solaris base.
+# Mirror the WCC_NO_RUST pattern: off-Linux link a weak cplus_demangle() stub
+# (demangling is cosmetic; the SAL oracle never needs it) in place of -liberty.
+unameS := $(shell uname -s)
+ifeq ($(unameS),Linux)
+IBERTY      := -liberty
+IBERTY_PREP := true
+else
+IBERTY      := cplus_demangle_stub.o
+IBERTY_PREP := printf '__attribute__((weak)) char *cplus_demangle(const char *m,int o){(void)m;(void)o;return (char*)0;}\n' > cplus_demangle_stub.c && $(CC) -c cplus_demangle_stub.c -o cplus_demangle_stub.o
+endif
+
 # Math library: prefer the platform libm; fall back to the bundled openlibm
 # only if the toolchain genuinely cannot link -lm. Decided by a link test
 # (robust to multiarch paths / linker scripts), mirroring wcc's SFRAMELIB probe.
@@ -50,6 +63,7 @@ MUSL_SYSROOT := /usr/include/x86_64-linux-musl
 
 all::
 	$(RUST_PREP)
+	$(IBERTY_PREP)
 	@if [ -n "$(NEED_OPENLIBM)" ]; then cd openlibm && make CFLAGS="-fpie -fPIC"; else echo "== system libm (-lm): skipping openlibm build"; fi
 	cd lua/src && make liblua.a CFLAGS="-fpie -fPIC"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) wsh.c -o wsh.o -c -fpie -fPIC -ldl -lreadline
@@ -60,10 +74,14 @@ all::
 	ar cr libwitch.a wsh.o helper.o linenoise.o
 	$(CC) $(CFLAGS) elfloader64.c -o elfloader64.o -c
 	$(CC) $(CFLAGS) disasm.c -o disasm.o -c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh $(WLINK) -liberty $(OBJLIB) -ldl -lcapstone
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh-`uname -m` $(WLINK) -liberty -lcapstone $(OBJLIB) -ldl -Wl,-rpath=/tmp/wsh/`uname -m`/,-rpath=/tmp/wsh/,-rpath=.
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh $(WLINK) $(IBERTY) $(OBJLIB) -ldl -lcapstone
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh-`uname -m` $(WLINK) $(IBERTY) -lcapstone $(OBJLIB) -ldl -Wl,-rpath=/tmp/wsh/`uname -m`/,-rpath=/tmp/wsh/,-rpath=.
 	cp wsh libwsh.so
+ifeq ($(unameS),Linux)
 	../wld/wld -l libwsh.so
+else
+	@echo "== $(unameS): skipping wld self-relink of libwsh.so (wld binary not built off-Linux)"
+endif
 	cp wsh ../../bin/
 
 # ---------------------------------------------------------------

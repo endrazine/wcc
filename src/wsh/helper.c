@@ -42,7 +42,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <regex.h>
-#include <sys/ptrace.h>
+#ifdef __linux__
+#include <sys/ptrace.h>	/* unused here; FreeBSD's pulls in u_int/uint64ptr_t that need BSD visibility */
+#endif
 #include <signal.h>
 #include <string.h>
 
@@ -99,8 +101,15 @@ int read_maps(int pid)
 	fmaps = fopen(mpath, "r");
 
 	if (fmaps == NULL) {
-		perror("[!!] Error reading maps file");
-		exit(1);	   
+		/* /proc/<pid>/maps is Linux-specific and in a Linux-only format.  It
+		 * feeds only map() (a display helper) plus the unused is_mapped() /
+		 * sec_from_addr(); the SAL oracle classifies faults from si_addr and the
+		 * page-fault error code, never from this list.  So on systems without a
+		 * Linux-format maps file, warn and continue with an empty section list
+		 * instead of aborting -- keeps wsh OS-independent. */
+		fprintf(stderr, "[!] %s: no Linux-format maps (%s); map() unavailable, SAL unaffected\n", mpath, strerror(errno));
+		nsections = 0;
+		return 0;
 	}
 
 	while ( fgets ( line, sizeof line, fmaps ) != NULL ) {

@@ -36,18 +36,23 @@
 #include <uthash.h>
 #include <utlist.h>
 #include <libgen.h>
+#include <fenv.h>	/* FE_DFL_ENV / fesetenv -- restore masked FP env after fault recovery */
 #include <lauxlib.h>
+#ifdef __linux__
 #include <sys/sendfile.h>
+#endif
 #include <string.h>
 #include <regex.h>
 #include <link.h>
 #include <sys/syscall.h>
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__linux__)
 #include <asm/prctl.h>
 #endif
 #include <dirent.h>
 #include <limits.h>
+#ifdef __linux__
 #include <linux/capability.h>
+#endif
 
 #ifndef ARCH_GET_FS
 #define ARCH_GET_FS 0x1003
@@ -295,7 +300,43 @@ static void _wsh_unbuffer_stdout(void)
 	                                       so reflected printf()/TAG output appears in real order */
 }
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__FreeBSD__) && (defined(__amd64__) || defined(__i386__))
+
+/*
+ * FreeBSD x86. The SA_SIGINFO handler receives a ucontext_t whose uc_mcontext
+ * is FreeBSD's mcontext_t -- named fields (mc_err/mc_rip), not glibc gregs[].
+ * As on Linux x86 the CPU hands us the page-fault error code in mc_err
+ * (bit 1 = write, bit 4 = instruction fetch), so no instruction decode is
+ * needed; the faulting data address comes from si_addr (get_fault_addr).
+ */
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	unsigned long err = (unsigned long)u->uc_mcontext.mc_err;
+	(void)signal;
+
+	if (err & (1UL << 4))
+		return FAULT_EXEC;
+	if (err & (1UL << 1))
+		return FAULT_WRITE;
+#if defined(__amd64__)
+	if (s->si_addr == (void *)u->uc_mcontext.mc_rip)
+#else
+	if (s->si_addr == (void *)u->uc_mcontext.mc_eip)
+#endif
+		return FAULT_EXEC;
+	return FAULT_READ;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+#if defined(__amd64__)
+	return (uintptr_t)u->uc_mcontext.mc_rip;
+#else
+	return (uintptr_t)u->uc_mcontext.mc_eip;
+#endif
+}
+
+#elif defined(__i386__) || defined(__amd64__)
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
 {
@@ -3965,7 +4006,7 @@ static int eflags_set(lua_State * L)
 */
 static int fsbase_get(lua_State * L)
 {
-#if defined(__amd64__)
+#if defined(__amd64__) && defined(__linux__)
 	unsigned long long base = 0;
 	if (syscall(SYS_arch_prctl, ARCH_GET_FS, &base) != 0) {
 		lua_pushnil(L);
@@ -3983,7 +4024,7 @@ static int fsbase_get(lua_State * L)
 
 static int gsbase_get(lua_State * L)
 {
-#if defined(__amd64__)
+#if defined(__amd64__) && defined(__linux__)
 	unsigned long long base = 0;
 	if (syscall(SYS_arch_prctl, ARCH_GET_GS, &base) != 0) {
 		lua_pushnil(L);
@@ -4400,6 +4441,16 @@ static int libcall(lua_State * L)
 		wsh_in_call = 0;
 		ret = -1;
 	}
+
+	/* FP-environment hygiene.  A signal taken during the call, followed by the
+	 * longjmp out of sighandler (which bypasses the kernel's sigreturn and thus
+	 * its restore of the FPU/SSE control word on some systems, e.g. FreeBSD),
+	 * can leave floating-point exceptions UNMASKED.  Post-processing and Lua
+	 * hooks then do ordinary math (math.log of a value derived from a faulted
+	 * call, size formatting, ...) and a benign NaN-producing op would trap as
+	 * SIGFPE and kill the interpreter.  wsh never asked to trap on arithmetic,
+	 * so restore the default (all-masked) environment before any further FP. */
+	fesetenv(FE_DFL_ENV);
 
 	// The call is over (returned, faulted or timed out): disarm the timeout
 	// BEFORE any post-processing. Post-processing (backtrace, result table,
@@ -5693,6 +5744,7 @@ int procmap_lua(void)
 
 int execlib(lua_State * L)
 {
+#ifdef __linux__
 //	int ret = 0;
 	int child = 0;
 	int status = 0;
@@ -5734,6 +5786,14 @@ int execlib(lua_State * L)
 	}
 
 	return 0;
+#else
+	/* ptrace self-tracing uses the Linux PTRACE_* API / PTRACE_O_* options,
+	 * which have no portable equivalent (BSD/Solaris use a different PT_* model).
+	 * The SAL oracle survives faults in the tested function via the SIGSEGV/
+	 * SIGBUS handler + sigsetjmp in libcall(), so on non-Linux we run the call
+	 * directly, without the ptrace wrapper. */
+	return libcall(L);
+#endif
 }
 
 int traceback(lua_State * L)
@@ -5955,7 +6015,7 @@ void bushandler(int signal, siginfo_t * s, void *ptr)
 	printf(" -- SIGBUS: %llx\t%llx:%s\n", u->uc_mcontext.gregs[REG_RIP], s->si_addr, hfault);
 */
 
-#if defined(__i386__) || defined(__amd64__)
+#if (defined(__i386__) || defined(__amd64__)) && defined(__linux__)
 	if(wsh->trace_unaligned){
 		if(wsh->opt_verbosetrace){
 			symbols_t *s = symbol_from_addr(u->uc_mcontext.gregs[REG_RIP]);
@@ -6090,7 +6150,7 @@ void traphandler(int signal, siginfo_t * s, void *ptr)
 //		u->uc_mcontext.gregs[REG_EFL] ^= 0x100;		// Set Trace flag
 	}
 
-#if defined(__i386__) || defined(__amd64__)
+#if (defined(__i386__) || defined(__amd64__)) && defined(__linux__)
 	/**
 	* Search corresponding Breakpoint
 	*/
@@ -6697,7 +6757,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 				mprotect((void*)page, globals_cached_pagesize, PROT_READ | PROT_WRITE | PROT_EXEC);
 
 				// Set Trace Flag so we trap after one instruction
-#if defined(__i386__) || defined(__amd64__)
+#if (defined(__i386__) || defined(__amd64__)) && defined(__linux__)
 				u->uc_mcontext.gregs[REG_EFL] |= 0x100;
 #else
 				// TODO: on non-x86, implement single-step via
@@ -8369,11 +8429,15 @@ int disable_core(lua_State * L)
 	int err = 0;
 
 	errno = 0;
+#ifdef __linux__
 	err = prctl(PR_SET_DUMPABLE, (long)0);
 
 	if(err){
 		printf("ERROR: prctl() %s\n", strerror(errno));
 	}
+#else
+	(void)err;		/* PR_SET_DUMPABLE is Linux-only */
+#endif
 
 	return 0;
 }
@@ -8386,10 +8450,14 @@ int enable_core(lua_State * L)
 	int err = 0;
 	errno = 0;
 
+#ifdef __linux__
 	err = prctl(PR_SET_DUMPABLE, (long)1);
 	if(err){
 		printf("ERROR: prctl() %s\n", strerror(errno));
 	}
+#else
+	(void)err;		/* PR_SET_DUMPABLE is Linux-only */
+#endif
 
 	return 0;
 }
@@ -8517,8 +8585,10 @@ int wsh_init(void)
 	// Set malloc options
 	set_alloc_opt();
 
-	// Set process name
+	// Set process name (prctl is Linux-only; harmless to skip elsewhere)
+#ifdef __linux__
 	prctl(PR_SET_NAME,"wsh",NULL,NULL,NULL);
+#endif
 
 	// Register disassembler functions
 	init_multiarch_support();
@@ -8952,7 +9022,25 @@ int attempt_to_patch(char *libname)
 	/**
 	* Copy binary under newly created directory, with Zero copy data (sendfile())
 	*/
+#ifdef __linux__
 	copied = sendfile(fdout, fdin, 0, sb.st_size);
+#else
+	/* Linux file->file sendfile() has no portable equivalent (FreeBSD's is
+	 * socket-only, different ABI), so copy with a plain read/write loop. */
+	{
+		char cpbuf[65536];
+		ssize_t r, w;
+		char *p;
+		copied = 0;
+		while ((r = read(fdin, cpbuf, sizeof(cpbuf))) > 0) {
+			for (p = cpbuf; r > 0; p += w, r -= w, copied += w) {
+				if ((w = write(fdout, p, r)) <= 0) { copied = -1; break; }
+			}
+			if (copied < 0) break;
+		}
+		if (r < 0) copied = -1;
+	}
+#endif
 	if(copied != sb.st_size){
 		fprintf(stderr, "ERROR: sendfile(); Copy failed: %s\n", strerror(errno));
 		return 0; // Fail
@@ -10501,7 +10589,13 @@ static int kcontext(lua_State * L)
 
 	/* --- identity (task_struct pid / tgid / real_parent) --- */
 	lua_pushstring(L, "pid");  lua_pushinteger(L, getpid());                   lua_settable(L, -3);
-	lua_pushstring(L, "tid");  lua_pushinteger(L, (lua_Integer)syscall(SYS_gettid)); lua_settable(L, -3);
+	lua_pushstring(L, "tid");
+#ifdef __linux__
+	lua_pushinteger(L, (lua_Integer)syscall(SYS_gettid));
+#else
+	lua_pushinteger(L, (lua_Integer)getpid()); /* no portable gettid; main-thread tid==pid here */
+#endif
+	lua_settable(L, -3);
 	lua_pushstring(L, "ppid"); lua_pushinteger(L, getppid());                  lua_settable(L, -3);
 	lua_pushstring(L, "pgrp"); lua_pushinteger(L, getpgrp());                  lua_settable(L, -3);
 	lua_pushstring(L, "sid");  lua_pushinteger(L, getsid(0));                  lua_settable(L, -3);
@@ -10512,6 +10606,7 @@ static int kcontext(lua_State * L)
 	lua_pushstring(L, "gid");  lua_pushinteger(L, getgid());  lua_settable(L, -3);
 	lua_pushstring(L, "egid"); lua_pushinteger(L, getegid()); lua_settable(L, -3);
 
+#ifdef __linux__
 	/* --- credentials: capability sets (struct cred -> cap_*) ---
 	 * Read via capget() so caps are in the always-available tier rather than
 	 * parsed from /proc. CapEff is the behaviour-deciding one: whether a
@@ -10540,6 +10635,7 @@ static int kcontext(lua_State * L)
 			lua_settable(L, -3);
 		}
 	}
+#endif /* __linux__ */
 
 	/* --- fs_struct: cwd (getcwd is a syscall; no /proc) --- */
 	if (getcwd(buf, sizeof(buf))) {
@@ -10547,6 +10643,13 @@ static int kcontext(lua_State * L)
 	}
 
 	/* --- signal_struct: BLOCKED mask, via sigprocmask (syscall) --- */
+#ifndef _NSIG
+#  ifdef NSIG
+#    define _NSIG NSIG
+#  else
+#    define _NSIG 64
+#  endif
+#endif
 	{
 		sigset_t set;
 		if (sigprocmask(SIG_BLOCK, NULL, &set) == 0) {

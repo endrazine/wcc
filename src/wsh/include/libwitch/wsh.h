@@ -29,7 +29,9 @@
 */
 
 #define _GNU_SOURCE
-#include <sys/prctl.h>
+#ifdef __linux__
+#include <sys/prctl.h>		/* Linux-only; prctl() call sites are __linux__-guarded */
+#endif
 #include <setjmp.h>
 #include <link.h>
 #include <stdlib.h>
@@ -47,13 +49,17 @@
 #include <sys/wait.h>
 #include <poll.h>
 #include <signal.h>
-#include <malloc.h>
+#ifdef __GLIBC__
+#include <malloc.h>		/* only needed for glibc mallopt(); absent on FreeBSD */
+#endif
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <ctype.h>
 #include <pthread.h>
 #include <sys/resource.h>
-#include <sys/sendfile.h>
+#ifdef __linux__
+#include <sys/sendfile.h>	/* Linux file->file sendfile(); FreeBSD's is socket-only */
+#endif
 #include <sys/ptrace.h>
 
 #ifdef __GLIBC__
