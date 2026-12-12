@@ -47,6 +47,46 @@
 
 
 // Architecture support table - only includes architectures available in most Capstone builds
+/* ELF e_machine constants: glibc/FreeBSD <elf.h> has them all; OpenBSD's
+ * <sys/exec_elf.h> omits machines it never targeted (e.g. EM_S390). Fixed
+ * gABI values; #ifndef so each is a no-op where the system defines it. */
+#ifndef EM_386
+#define EM_386       3
+#endif
+#ifndef EM_68K
+#define EM_68K       4
+#endif
+#ifndef EM_SPARC
+#define EM_SPARC     2
+#endif
+#ifndef EM_MIPS
+#define EM_MIPS      8
+#endif
+#ifndef EM_PPC
+#define EM_PPC       20
+#endif
+#ifndef EM_PPC64
+#define EM_PPC64     21
+#endif
+#ifndef EM_S390
+#define EM_S390      22
+#endif
+#ifndef EM_ARM
+#define EM_ARM       40
+#endif
+#ifndef EM_SPARCV9
+#define EM_SPARCV9   43
+#endif
+#ifndef EM_X86_64
+#define EM_X86_64    62
+#endif
+#ifndef EM_AARCH64
+#define EM_AARCH64   183
+#endif
+#ifndef EM_RISCV
+#define EM_RISCV     243
+#endif
+
 static arch_info_t supported_archs[] = {
 	// Traditional processors
 	{ "x86", { "i386", "ia32", ""}, CS_ARCH_X86, CS_MODE_32, EM_386, "Intel x86 32-bit", "Traditional" },
