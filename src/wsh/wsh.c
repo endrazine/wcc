@@ -514,62 +514,64 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
 }
 
-#elif defined(__aarch64__) && defined(__FreeBSD__)
+#elif defined(__aarch64__) && (defined(__FreeBSD__) || defined(__OpenBSD__))
 
 /*
- * FreeBSD/arm64: the signal mcontext carries NO ESR, so the Linux
- * WnR shortcut via sigcontext.__reserved[] is unavailable.  Classify
- * by decoding the faulting instruction -- like the RISC targets.  On
- * AArch64 every load/store has exactly one memory operand, so
- * capstone's per-operand access flag resolves READ vs WRITE with no
- * effective-address math.  The faulting PC is mc_gpregs.gp_elr.
+ * BSD/arm64: no ESR in the signal frame, so classify by decoding the
+ * faulting instruction -- but WITHOUT capstone. capstone's decoder runs
+ * inside the SIGSEGV handler, and capstone 4.0's AArch64_getInstruction
+ * segfaults there on OpenBSD (and calling a disassembler library from a
+ * signal handler is fragile across capstone versions anyway). AArch64 is
+ * fixed-width 32-bit and every load/store encoding carries the
+ * load(1)/store(0) distinction in bit 22 (LDR/STR, LDP/STP, LDRB/STRB,
+ * LDUR/STUR, exclusive and SIMD forms all agree), so a single read of the
+ * faulting instruction word is enough: malloc-free, signal-safe, and
+ * capstone-version-independent. PC: FreeBSD mc_gpregs.gp_elr, OpenBSD
+ * sc_elr (ucontext_t aliases struct sigcontext).
  */
-#include <capstone/capstone.h>
-
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
-	return (uintptr_t)u->uc_mcontext.mc_gpregs.gp_elr;
+#if defined(__OpenBSD__)
+	return (uintptr_t)u->sc_elr;   /* OpenBSD: ucontext_t aliases struct sigcontext */
+#else
+	return (uintptr_t)u->uc_mcontext.mc_gpregs.gp_elr;   /* FreeBSD */
+#endif
 }
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
 {
-	static csh     handle;
-	static cs_insn *insn;
-	static int     cs_ready = 0;
-	uintptr_t      pc    = get_fault_pc(u);
-	const uint8_t *code  = (const uint8_t *)pc;
-	size_t         csize = 4;            /* AArch64 insns are fixed 32-bit */
-	uint64_t       addr  = (uint64_t)pc;
-	unsigned int   result = FAULT_UNKNOWN;
+	uintptr_t pc = get_fault_pc(u);
 
-	if (s->si_addr == (void *)pc)        /* instruction-fetch fault */
+	(void)signal;
+
+	/* Instruction-fetch fault: the faulting address equals the PC. */
+	if (s->si_addr == (void *)pc)
 		return FAULT_EXEC;
 
-	if (!cs_ready) {
-		if (cs_open(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, &handle) != CS_ERR_OK)
-			return FAULT_UNKNOWN;
-		cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
-		insn = cs_malloc(handle);
-		cs_ready = 1;
-	}
-	if (!insn)
+#if defined(__OpenBSD__)
+	/*
+	 * OpenBSD/arm64 maps .text execute-only (and mimmutable-locked), so the
+	 * faulting instruction cannot be read back here, and OpenBSD puts no ESR
+	 * in the signal frame -- neither the instruction-decode nor the
+	 * error-code classify path is available. The fault address, signal and
+	 * PC are still recovered by the handler (saved before this call);
+	 * READ/WRITE is left to the page-protection method. Do NOT read *pc:
+	 * that load itself faults and would turn a recoverable trap into an
+	 * unrecoverable re-entrant crash.
+	 */
+	return FAULT_UNKNOWN;
+#else
+	{
+		/* FreeBSD/arm64: .text is readable; decode the faulting insn.
+		 * AArch64 is fixed-width 32-bit and bit 22 is load(1)/store(0)
+		 * across LDR/STR, LDP/STP, LDRB/STRB, LDUR/STUR, exclusive and
+		 * SIMD forms. No library call and no allocation -- signal-safe. */
+		uint32_t insn = *(const volatile uint32_t *)pc;
+		if ((insn & 0x0a000000u) == 0x08000000u)
+			return (insn & (1u << 22)) ? FAULT_READ : FAULT_WRITE;
 		return FAULT_UNKNOWN;
-
-	if (cs_disasm_iter(handle, &code, &csize, &addr, insn) && insn->detail) {
-		cs_arm64 *a = &insn->detail->arm64;
-		int i, any_read = 0, any_write = 0;
-		for (i = 0; i < a->op_count; i++) {
-			if (a->operands[i].type != ARM64_OP_MEM)
-				continue;
-			if (a->operands[i].access & CS_AC_WRITE) any_write = 1;
-			if (a->operands[i].access & CS_AC_READ)  any_read  = 1;
-		}
-		if (any_write)      result = FAULT_WRITE;
-		else if (any_read)  result = FAULT_READ;
-		else if (insn->mnemonic[0]=='s' && insn->mnemonic[1]=='t') result = FAULT_WRITE;
-		else if (insn->mnemonic[0]=='l' && insn->mnemonic[1]=='d') result = FAULT_READ;
 	}
-	return result;
+#endif
 }
 
 #elif defined(__aarch64__)
@@ -7045,6 +7047,26 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		longjmp(wsh->longjmp_ptr, 1);
 	}
 	wsh->in_fault = 1;
+
+#if defined(__OpenBSD__) && defined(__aarch64__)
+	/*
+	 * OpenBSD/arm64 cannot decode the fault type in-process (execute-only
+	 * .text, no ESR), so classify_fault() returns UNKNOWN there. Record the
+	 * fault address, signal and PC up front -- BEFORE classify_fault() and
+	 * before any allocating report -- so they are preserved regardless of
+	 * the fault type being undecidable. Every other target is byte-for-byte
+	 * unchanged (its classify succeeds and the existing block below records
+	 * everything). READ/WRITE here is left to the page-protection method.
+	 */
+	if (!wsh->totsignals) {
+		wsh->firstsignal = signal;
+		wsh->firstsicode = s->si_code;
+		wsh->faultaddr   = (void *)get_fault_addr(s, u);
+		wsh->btcaller    = get_fault_pc(u);
+		if (wsh->errcontext)
+			memcpy(wsh->errcontext, u, sizeof(ucontext_t));
+	}
+#endif
 
 	/**
 	* When globals tracing is active, restore all tracked pages BEFORE
