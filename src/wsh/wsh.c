@@ -514,6 +514,64 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
 }
 
+#elif defined(__aarch64__) && defined(__FreeBSD__)
+
+/*
+ * FreeBSD/arm64: the signal mcontext carries NO ESR, so the Linux
+ * WnR shortcut via sigcontext.__reserved[] is unavailable.  Classify
+ * by decoding the faulting instruction -- like the RISC targets.  On
+ * AArch64 every load/store has exactly one memory operand, so
+ * capstone's per-operand access flag resolves READ vs WRITE with no
+ * effective-address math.  The faulting PC is mc_gpregs.gp_elr.
+ */
+#include <capstone/capstone.h>
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.mc_gpregs.gp_elr;
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	static csh     handle;
+	static cs_insn *insn;
+	static int     cs_ready = 0;
+	uintptr_t      pc    = get_fault_pc(u);
+	const uint8_t *code  = (const uint8_t *)pc;
+	size_t         csize = 4;            /* AArch64 insns are fixed 32-bit */
+	uint64_t       addr  = (uint64_t)pc;
+	unsigned int   result = FAULT_UNKNOWN;
+
+	if (s->si_addr == (void *)pc)        /* instruction-fetch fault */
+		return FAULT_EXEC;
+
+	if (!cs_ready) {
+		if (cs_open(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, &handle) != CS_ERR_OK)
+			return FAULT_UNKNOWN;
+		cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
+		insn = cs_malloc(handle);
+		cs_ready = 1;
+	}
+	if (!insn)
+		return FAULT_UNKNOWN;
+
+	if (cs_disasm_iter(handle, &code, &csize, &addr, insn) && insn->detail) {
+		cs_arm64 *a = &insn->detail->arm64;
+		int i, any_read = 0, any_write = 0;
+		for (i = 0; i < a->op_count; i++) {
+			if (a->operands[i].type != ARM64_OP_MEM)
+				continue;
+			if (a->operands[i].access & CS_AC_WRITE) any_write = 1;
+			if (a->operands[i].access & CS_AC_READ)  any_read  = 1;
+		}
+		if (any_write)      result = FAULT_WRITE;
+		else if (any_read)  result = FAULT_READ;
+		else if (insn->mnemonic[0]=='s' && insn->mnemonic[1]=='t') result = FAULT_WRITE;
+		else if (insn->mnemonic[0]=='l' && insn->mnemonic[1]=='d') result = FAULT_READ;
+	}
+	return result;
+}
+
 #elif defined(__aarch64__)
 
 #ifndef ESR_MAGIC
