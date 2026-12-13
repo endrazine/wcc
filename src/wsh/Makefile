@@ -56,7 +56,11 @@ ifeq ($(unamem), x86_64)
 CFLAGS += -masm=intel
 endif
 
-ifeq ($(unamem), x86_64)
+# The custom linker script is Linux-only: DragonFly also reports uname -m
+# 'x86_64' (FreeBSD/OpenBSD say 'amd64' and already skip it), but its default
+# ld.gold cannot parse script.lds. wsh links fine without it on the BSDs, so
+# gate WLINK on Linux x86_64 specifically.
+ifeq ($(unamem)-$(unameS), x86_64-Linux)
 WLINK	= -Wl,-T -Wl,script.lds
 else
 WLINK	=
