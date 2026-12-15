@@ -552,16 +552,25 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 
 #if defined(__OpenBSD__)
 	/*
-	 * OpenBSD/arm64 maps .text execute-only (and mimmutable-locked), so the
-	 * faulting instruction cannot be read back here, and OpenBSD puts no ESR
-	 * in the signal frame -- neither the instruction-decode nor the
-	 * error-code classify path is available. The fault address, signal and
-	 * PC are still recovered by the handler (saved before this call);
-	 * READ/WRITE is left to the page-protection method. Do NOT read *pc:
-	 * that load itself faults and would turn a recoverable trap into an
-	 * unrecoverable re-entrant crash.
+	 * OpenBSD/arm64 maps .text execute-only, so the faulting instruction
+	 * cannot be decoded in-process -- but it does not need to be: OpenBSD
+	 * delivers ESR_EL1 to userland in si_trapno (initsiginfo: si_trapno =
+	 * trapno; arm64 udata_abort passes the ESR as trapno). si_trapno is int,
+	 * but the exception class (bits 31:26) and the data-abort WnR bit (bit 6)
+	 * are in the low 32 bits, so the truncation is lossless here. No *pc read
+	 * -> no re-entrant fault. EC 0x24/0x25 = data abort (WnR = write, unless
+	 * CM bit 8 = cache maintenance); EC 0x20/0x21 = instruction abort.
 	 */
-	return FAULT_UNKNOWN;
+	{
+		uint32_t esr = (uint32_t) s->si_trapno;
+		unsigned int ec = (esr >> 26) & 0x3f;
+		if (ec == 0x20 || ec == 0x21)
+			return FAULT_EXEC;
+		if (ec == 0x24 || ec == 0x25)
+			return (!(esr & (1u << 8)) && (esr & (1u << 6)))
+			       ? FAULT_WRITE : FAULT_READ;
+		return FAULT_UNKNOWN;
+	}
 #else
 	{
 		/* FreeBSD/arm64: .text is readable; decode the faulting insn.
@@ -881,14 +890,21 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 
 #if defined(__OpenBSD__)
 	/*
-	 * OpenBSD/mips64 maps .text execute-only, so reading the faulting
-	 * instruction here would itself fault (re-entrant crash), and the
-	 * signal frame carries no access-type bits. Address-only, exactly
-	 * like OpenBSD/arm64: fault address + signal are recovered by the
-	 * handler (saved before this call); READ/WRITE is left undetermined.
+	 * OpenBSD/mips64 delivers the faulting access type to userland in
+	 * si_trapno: itsa() sets ucode = access_type (PROT_READ on a TLB load
+	 * miss, PROT_WRITE on a store miss, PROT_EXEC on an instruction fetch)
+	 * and passes it as the trapsignal() trapno, stored into si_trapno by
+	 * initsiginfo(). So no instruction decode (and no execute-only .text
+	 * read) is needed -- just read the vm_prot_t mask.
 	 */
 	(void)pc;
-	return FAULT_UNKNOWN;
+	{
+		int at = s->si_trapno;		/* vm_prot_t: PROT_READ 1, WRITE 2, EXEC 4 */
+		if (at & PROT_EXEC)  return FAULT_EXEC;
+		if (at & PROT_WRITE) return FAULT_WRITE;
+		if (at & PROT_READ)  return FAULT_READ;
+		return FAULT_UNKNOWN;
+	}
 #else
 	return mips_classify_insn(pc);
 #endif
