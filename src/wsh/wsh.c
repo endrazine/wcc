@@ -514,7 +514,7 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
 }
 
-#elif defined(__aarch64__) && (defined(__FreeBSD__) || defined(__OpenBSD__))
+#elif defined(__aarch64__) && (defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
 
 /*
  * BSD/arm64: no ESR in the signal frame, so classify by decoding the
@@ -533,6 +533,8 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
 #if defined(__OpenBSD__)
 	return (uintptr_t)u->sc_elr;   /* OpenBSD: ucontext_t aliases struct sigcontext */
+#elif defined(__NetBSD__)
+	return (uintptr_t)_UC_MACHINE_PC(u);   /* NetBSD: uc_mcontext.__gregs[_REG_PC] */
 #else
 	return (uintptr_t)u->uc_mcontext.mc_gpregs.gp_elr;   /* FreeBSD */
 #endif
@@ -5181,6 +5183,17 @@ char* universal_demangle(const char* symbol) {
     return demangled ? demangled : strdup(symbol);
 }
 
+#if defined(__NetBSD__)
+/*
+ * Load base of the object currently being scanned, set by the caller just
+ * before scan_syms(). On NetBSD scan_syms() runs inside a dl_iterate_phdr()
+ * callback, which holds ld.elf_so's exclusive rtld lock; any dl* call
+ * (dlopen/dlsym via resolve_addr) re-enters that lock and self-deadlocks.
+ * So NetBSD derives the runtime address as base + st_value instead.
+ */
+static unsigned long int wsh_scan_base;
+#endif
+
 void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname, unsigned int nsym)
 {
     unsigned int cnt = 0;
@@ -5244,11 +5257,19 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
             break;
         }
 
+#if defined(__NetBSD__)
+        /* No dl* here: see wsh_scan_base note. Undefined (imported)
+         * symbols have st_value == 0 and are skipped as before. */
+        address = sym->st_value
+               ? (wsh_scan_base + (unsigned long int) sym->st_value)
+               : (unsigned long int) -1;
+#else
         if (symname) {
             address = resolve_addr(symname, libname);
         } else {
             address = (unsigned long int) -1;
         }
+#endif
 
         demangled = universal_demangle(symname);
 
@@ -5281,12 +5302,30 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 snprintf(luacmd,1023, "function %s (a, b, c, d, e, f, g, h) j,k = libcall(%s, a, b, c, d, e, f, g, h); return j, k; end\n", demangled, newname);
                 luabuff_append(luacmd);
                 free(luacmd);
+#if defined(__NetBSD__)
+                /* No dl* inside dl_iterate_phdr (rtld deadlock on NetBSD):
+                 * register with the resolved address + known binding. */
+                add_symbol(demangled, libname, "Function",
+                           symbol_tobind(ELF_ST_BIND(sym->st_info)),
+                           (unsigned long int) sym->st_value, 0, address);
+#else
                 scan_symbol(demangled, libname, ELF_ST_BIND(sym->st_info));
+#endif
             } else {
+#if defined(__NetBSD__)
+                add_symbol(symname, libname, htype,
+                           symbol_tobind(ELF_ST_BIND(sym->st_info)),
+                           (unsigned long int) sym->st_value, sym->st_size, address);
+                if (msync((void *)(address & ~((unsigned long)getpagesize()-1)), getpagesize(), 0) == 0) {
+                    lua_pushlstring(wsh->L, (char *) address, sym->st_size);
+                    lua_setglobal(wsh->L, symname);
+                }
+#else
                 if((!scan_symbol(symname, libname, ELF_ST_BIND(sym->st_info)))&&(msync((void *)(address & ~((unsigned long)getpagesize()-1)), getpagesize(), 0) == 0)) {
                     lua_pushlstring(wsh->L, (char *) address, sym->st_size);
                     lua_setglobal(wsh->L, symname);
                 }
+#endif
             }
         }
 
@@ -5627,6 +5666,9 @@ static int sym_callback(struct dl_phdr_info *info, size_t size, void *data)
             printf("  * Parsing symbols from %s (base: %p, symbols: %u)\n", 
                    libname, (void*)info->dlpi_addr, nsym);
         }
+#if defined(__NetBSD__)
+        wsh_scan_base = (unsigned long int) info->dlpi_addr;
+#endif
         scan_syms(dynstr, dynsym, dynstrsz, (char *) libname, nsym);
     } else {
         if (wsh->opt_verbose) {
