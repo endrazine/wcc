@@ -835,17 +835,37 @@ static inline unsigned int mips_classify_insn(uintptr_t pc)
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
 {
+#if defined(__OpenBSD__)
+	uintptr_t pc = (uintptr_t)u->sc_pc;   /* OpenBSD: ucontext_t aliases struct sigcontext */
+#else
 	uintptr_t pc = (uintptr_t)u->uc_mcontext.pc;
+#endif
 
 	if (s->si_addr == (void *)pc)
 		return FAULT_EXEC;
 
+#if defined(__OpenBSD__)
+	/*
+	 * OpenBSD/mips64 maps .text execute-only, so reading the faulting
+	 * instruction here would itself fault (re-entrant crash), and the
+	 * signal frame carries no access-type bits. Address-only, exactly
+	 * like OpenBSD/arm64: fault address + signal are recovered by the
+	 * handler (saved before this call); READ/WRITE is left undetermined.
+	 */
+	(void)pc;
+	return FAULT_UNKNOWN;
+#else
 	return mips_classify_insn(pc);
+#endif
 }
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
+#if defined(__OpenBSD__)
+	return (uintptr_t)u->sc_pc;
+#else
 	return (uintptr_t)u->uc_mcontext.pc;
+#endif
 }
 
 #elif defined(__s390x__) || defined(__s390__)
@@ -5183,7 +5203,7 @@ char* universal_demangle(const char* symbol) {
     return demangled ? demangled : strdup(symbol);
 }
 
-#if defined(__NetBSD__)
+#if defined(__NetBSD__) || (defined(__OpenBSD__) && defined(__mips__))
 /*
  * Load base of the object currently being scanned, set by the caller just
  * before scan_syms(). On NetBSD scan_syms() runs inside a dl_iterate_phdr()
@@ -5257,7 +5277,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
             break;
         }
 
-#if defined(__NetBSD__)
+#if defined(__NetBSD__) || (defined(__OpenBSD__) && defined(__mips__))
         /* No dl* here: see wsh_scan_base note. Undefined (imported)
          * symbols have st_value == 0 and are skipped as before. */
         address = sym->st_value
@@ -5302,7 +5322,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 snprintf(luacmd,1023, "function %s (a, b, c, d, e, f, g, h) j,k = libcall(%s, a, b, c, d, e, f, g, h); return j, k; end\n", demangled, newname);
                 luabuff_append(luacmd);
                 free(luacmd);
-#if defined(__NetBSD__)
+#if defined(__NetBSD__) || (defined(__OpenBSD__) && defined(__mips__))
                 /* No dl* inside dl_iterate_phdr (rtld deadlock on NetBSD):
                  * register with the resolved address + known binding. */
                 add_symbol(demangled, libname, "Function",
@@ -5312,7 +5332,7 @@ void scan_syms(char *dynstr, Elf_Sym * sym, unsigned long int sz, char *libname,
                 scan_symbol(demangled, libname, ELF_ST_BIND(sym->st_info));
 #endif
             } else {
-#if defined(__NetBSD__)
+#if defined(__NetBSD__) || (defined(__OpenBSD__) && defined(__mips__))
                 add_symbol(symname, libname, htype,
                            symbol_tobind(ELF_ST_BIND(sym->st_info)),
                            (unsigned long int) sym->st_value, sym->st_size, address);
@@ -5666,7 +5686,7 @@ static int sym_callback(struct dl_phdr_info *info, size_t size, void *data)
             printf("  * Parsing symbols from %s (base: %p, symbols: %u)\n", 
                    libname, (void*)info->dlpi_addr, nsym);
         }
-#if defined(__NetBSD__)
+#if defined(__NetBSD__) || (defined(__OpenBSD__) && defined(__mips__))
         wsh_scan_base = (unsigned long int) info->dlpi_addr;
 #endif
         scan_syms(dynstr, dynsym, dynstrsz, (char *) libname, nsym);
@@ -7090,7 +7110,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	}
 	wsh->in_fault = 1;
 
-#if defined(__OpenBSD__) && defined(__aarch64__)
+#if defined(__OpenBSD__) && (defined(__aarch64__) || defined(__mips__))
 	/*
 	 * OpenBSD/arm64 cannot decode the fault type in-process (execute-only
 	 * .text, no ESR), so classify_fault() returns UNKNOWN there. Record the
