@@ -724,6 +724,41 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return (uintptr_t)u->uc_mcontext.__gregs[REG_PC];
 }
 
+#elif (defined(__powerpc__) || defined(__powerpc64__) || defined(__ppc__)) && defined(__FreeBSD__)
+
+/*
+ * FreeBSD PowerPC. The SA_SIGINFO handler receives a ucontext_t whose
+ * uc_mcontext is a flat mcontext_t (no Linux pt_regs). The trapframe is
+ * exposed through mc_frame[] macros (<machine/ucontext.h>): mc_srr0 is the
+ * faulting instruction address, mc_exc the exception vector (0x300 = DSI
+ * data access, 0x400 = ISI instruction fetch), mc_dsisr the DSISR and
+ * mc_dar the faulting data address. As on Linux PPC the CPU hands us the
+ * access type in DSISR (IBM bit 6, i.e. C (1<<25), set on a store), so no
+ * instruction decode is needed; the faulting data address comes from
+ * si_addr (get_fault_addr). Little- and big-endian PPC share this layout.
+ */
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	unsigned long exc = (unsigned long)u->uc_mcontext.mc_exc;
+	(void)signal;
+
+	if (exc == 0x400)
+		return FAULT_EXEC;		/* ISI: instruction fetch */
+	if (exc == 0x300) {			/* DSI: data access */
+		if ((unsigned long)u->uc_mcontext.mc_dsisr & (1UL << 25))
+			return FAULT_WRITE;	/* DSISR store bit (IBM bit 6) */
+		return FAULT_READ;
+	}
+	if (s->si_addr == (void *)u->uc_mcontext.mc_srr0)
+		return FAULT_EXEC;
+	return FAULT_UNKNOWN;
+}
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+	return (uintptr_t)u->uc_mcontext.mc_srr0;
+}
+
 #elif defined(__powerpc__) || defined(__powerpc64__) || defined(__ppc__)
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
