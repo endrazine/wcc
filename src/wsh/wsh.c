@@ -770,6 +770,23 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 
 #elif defined(__powerpc__) || defined(__powerpc64__) || defined(__ppc__)
 
+/*
+ * musl leaves `struct pt_regs` opaque in userspace, so its fields cannot be
+ * named -- but the mcontext still hands us the pointer, and the powerpc
+ * pt_regs layout is a fixed kernel ABI (an array of unsigned longs: NIP at
+ * slot 32, TRAP at 40, DSISR at 42). Index those slots on musl; glibc
+ * completes the struct, keeps the named fields, and its codegen is unchanged.
+ */
+#if defined(__linux__) && !defined(__GLIBC__)
+#  define WSH_PPC_NIP(r)   (((unsigned long *)(r))[32])  /* PT_NIP   */
+#  define WSH_PPC_TRAP(r)  (((unsigned long *)(r))[40])  /* PT_TRAP  */
+#  define WSH_PPC_DSISR(r) (((unsigned long *)(r))[42])  /* PT_DSISR */
+#else
+#  define WSH_PPC_NIP(r)   ((r)->nip)
+#  define WSH_PPC_TRAP(r)  ((r)->trap)
+#  define WSH_PPC_DSISR(r) ((r)->dsisr)
+#endif
+
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
 {
 	/*
@@ -778,25 +795,25 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 	 *   trap = 0x300 (DSI) -> data access; DSISR bit 25 = store
 	 */
 	struct pt_regs *regs = u->uc_mcontext.regs;
-	unsigned long trap = regs->trap;
+	unsigned long trap = WSH_PPC_TRAP(regs);
 
 	if (trap == 0x400)
 		return FAULT_EXEC;
 	if (trap == 0x300) {
-		if (regs->dsisr & (1UL << 25))
+		if (WSH_PPC_DSISR(regs) & (1UL << 25))
 			return FAULT_WRITE;
 		return FAULT_READ;
 	}
 
 	/* Fallback for other trap types */
-	if (s->si_addr == (void *)regs->nip)
+	if (s->si_addr == (void *)WSH_PPC_NIP(regs))
 		return FAULT_EXEC;
 	return FAULT_UNKNOWN;
 }
 
 static inline uintptr_t get_fault_pc(ucontext_t *u)
 {
-	return (uintptr_t)u->uc_mcontext.regs->nip;
+	return (uintptr_t)WSH_PPC_NIP(u->uc_mcontext.regs);
 }
 
 #elif defined(__mips__) || defined(__mips64__)
