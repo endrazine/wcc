@@ -24,7 +24,12 @@ endif
 # Mirror the WCC_NO_RUST pattern: off-Linux link a weak cplus_demangle() stub
 # (demangling is cosmetic; the SAL oracle never needs it) in place of -liberty.
 unameS := $(shell uname -s)
-ifeq ($(unameS),Linux)
+# musl Linux (Alpine) has no binutils libiberty and (per install-wcc.sh)
+# builds no standalone wld binary, so treat it like *BSD/Solaris for both the
+# libiberty link and the wld self-relink below. glibc Linux: IS_MUSL empty ->
+# "$(unameS)$(IS_MUSL)" == "Linux" -> behaves exactly as before.
+IS_MUSL := $(shell [ "$(unameS)" = Linux ] && { [ -f /etc/alpine-release ] || $(CC) -dumpmachine 2>/dev/null | grep -q musl; } && echo 1)
+ifeq ($(unameS)$(IS_MUSL),Linux)
 IBERTY      := -liberty
 IBERTY_PREP := true
 else
@@ -85,7 +90,7 @@ all::
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh $(WLINK) $(IBERTY) $(OBJLIB) $(DL) -lcapstone
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) ../wld/wld.o disasm.o elfloader64.o wsh.o helper.o linenoise.o wshmain.o -o wsh-`uname -m` $(WLINK) $(IBERTY) -lcapstone $(OBJLIB) $(DL) -Wl,-rpath=/tmp/wsh/`uname -m`/,-rpath=/tmp/wsh/,-rpath=.
 	cp wsh libwsh.so
-ifeq ($(unameS),Linux)
+ifeq ($(unameS)$(IS_MUSL),Linux)
 	../wld/wld -l libwsh.so
 else
 	@echo "== $(unameS): skipping wld self-relink of libwsh.so (wld binary not built off-Linux)"
