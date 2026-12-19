@@ -2356,6 +2356,36 @@ static symbols_t *public_symbol_from_addr(unsigned long int addr)
 /**
 * Generate headers
 */
+/**
+* Recover the public symbol for a resolved GNU IFUNC address.
+*
+* On glibc the hot mem/str functions (memcpy, strlen, ...) are
+* STT_GNU_IFUNC: dlsym()/the PLT resolve them to a hidden CPU-specific
+* variant (__memcpy_avx_unaligned_erms, ...) with no public .dynsym entry,
+* so dladdr()/symbol_from_addr() on the *resolved* address return nothing.
+* The oracle calls libcall(dlsym(NULL,name), ...), so arg[0] is exactly that
+* resolved address: reverse-map it to the standard name by matching
+* dlsym(RTLD_DEFAULT,name) over indirect_function_names[], then return that
+* name's already-reflected record. Additive fallback: only used when the
+* address-based lookups miss, so non-IFUNC / non-glibc paths never reach it.
+*/
+extern const char *indirect_function_names[];
+static symbols_t *ifunc_symbol_from_resolved_addr(unsigned long int addr)
+{
+#ifdef __GLIBC__
+	if (!addr) { return NULL; }
+	for (const char **n = indirect_function_names; *n; n++) {
+		if ((unsigned long int)(uintptr_t)dlsym(RTLD_DEFAULT, *n) == addr) {
+			return symbol_from_name((char *)*n);
+		}
+	}
+#else
+	(void)addr;
+#endif
+	return NULL;
+}
+
+
 int headers(lua_State * L)
 {
 	symbols_t *s = 0, *stmp = 0;
@@ -3913,6 +3943,7 @@ int learn_proto(unsigned long*arg, unsigned long int faultaddr, int reason)
 
 	s = public_symbol_from_addr(arg[0]);
 	if (!s) { s = symbol_from_addr(arg[0]); }
+	if (!s) { s = ifunc_symbol_from_resolved_addr(arg[0]); } /* glibc IFUNC: resolved variant has no public symbol */
 	if (!s) { return 0; }
 
 	if(!wsh->learnfile){
@@ -5092,6 +5123,7 @@ static int libcall(lua_State * L)
 
 	symbols_t *symlib = public_symbol_from_addr(arg[0]);
 	if (!symlib) { symlib = symbol_from_addr(arg[0]); }
+	if (!symlib) { symlib = ifunc_symbol_from_resolved_addr(arg[0]); } /* glibc IFUNC fallback */
 	symbols_t *symimpl = symbol_from_addr(arg[0]);
 	if(symlib){
 		lua_pushstring(L,"alibcall");		/* key */
