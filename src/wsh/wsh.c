@@ -493,6 +493,123 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 	return ret;
 }
 
+#elif defined(__GNU__) && (defined(__i386__) || defined(__amd64__))
+
+/*
+ * GNU/Hurd x86. GNU Mach delivers EXC_BAD_ACCESS without the x86 page-fault
+ * error code, so uc_mcontext.gregs[REG_ERR] carries no read/write bit (it reads
+ * 0, and every access would look like a read). We classify instead by decoding
+ * the faulting instruction with capstone -- the same strategy as the OpenBSD
+ * x86 branch above -- reaching the registers through glibc's gregs[] array,
+ * which Hurd DOES populate with the GPRs and the PC. capstone is built by the
+ * installer on Hurd (no system capstone there).
+ */
+#include <capstone/capstone.h>
+
+static inline uintptr_t get_fault_pc(ucontext_t *u)
+{
+#if defined(__amd64__)
+	return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
+#else
+	return (uintptr_t)u->uc_mcontext.gregs[REG_EIP];
+#endif
+}
+
+/* capstone x86_reg -> value from Hurd's gregs[], to recompute a memory
+ * operand's effective address. */
+static inline unsigned long hurd_regval(ucontext_t *u, x86_reg r)
+{
+	switch (r) {
+#if defined(__amd64__)
+	case X86_REG_RIP: return (unsigned long)u->uc_mcontext.gregs[REG_RIP];
+	case X86_REG_RAX: return (unsigned long)u->uc_mcontext.gregs[REG_RAX];
+	case X86_REG_RBX: return (unsigned long)u->uc_mcontext.gregs[REG_RBX];
+	case X86_REG_RCX: return (unsigned long)u->uc_mcontext.gregs[REG_RCX];
+	case X86_REG_RDX: return (unsigned long)u->uc_mcontext.gregs[REG_RDX];
+	case X86_REG_RSI: return (unsigned long)u->uc_mcontext.gregs[REG_RSI];
+	case X86_REG_RDI: return (unsigned long)u->uc_mcontext.gregs[REG_RDI];
+	case X86_REG_RBP: return (unsigned long)u->uc_mcontext.gregs[REG_RBP];
+	case X86_REG_RSP: return (unsigned long)u->uc_mcontext.gregs[REG_RSP];
+	case X86_REG_R8:  return (unsigned long)u->uc_mcontext.gregs[REG_R8];
+	case X86_REG_R9:  return (unsigned long)u->uc_mcontext.gregs[REG_R9];
+	case X86_REG_R10: return (unsigned long)u->uc_mcontext.gregs[REG_R10];
+	case X86_REG_R11: return (unsigned long)u->uc_mcontext.gregs[REG_R11];
+	case X86_REG_R12: return (unsigned long)u->uc_mcontext.gregs[REG_R12];
+	case X86_REG_R13: return (unsigned long)u->uc_mcontext.gregs[REG_R13];
+	case X86_REG_R14: return (unsigned long)u->uc_mcontext.gregs[REG_R14];
+	case X86_REG_R15: return (unsigned long)u->uc_mcontext.gregs[REG_R15];
+#else
+	case X86_REG_EIP: return (unsigned long)u->uc_mcontext.gregs[REG_EIP];
+	case X86_REG_EAX: return (unsigned long)u->uc_mcontext.gregs[REG_EAX];
+	case X86_REG_EBX: return (unsigned long)u->uc_mcontext.gregs[REG_EBX];
+	case X86_REG_ECX: return (unsigned long)u->uc_mcontext.gregs[REG_ECX];
+	case X86_REG_EDX: return (unsigned long)u->uc_mcontext.gregs[REG_EDX];
+	case X86_REG_ESI: return (unsigned long)u->uc_mcontext.gregs[REG_ESI];
+	case X86_REG_EDI: return (unsigned long)u->uc_mcontext.gregs[REG_EDI];
+	case X86_REG_EBP: return (unsigned long)u->uc_mcontext.gregs[REG_EBP];
+	case X86_REG_ESP: return (unsigned long)u->uc_mcontext.gregs[REG_ESP];
+#endif
+	default: return 0;
+	}
+}
+
+static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
+{
+	static csh handle = 0;
+	static cs_insn *insn = NULL;
+	uintptr_t pc = get_fault_pc(u);
+	uintptr_t fault = (uintptr_t)s->si_addr;
+	const uint8_t *code;
+	size_t left = 15;
+	uint64_t a = pc;
+	unsigned int ret = FAULT_READ;
+	int i, any_write = 0, any_read = 0;
+
+	(void)signal;
+
+	/* Instruction-fetch fault: faulting address is the (unmapped) PC itself. */
+	if (fault == pc)
+		return FAULT_EXEC;
+
+	if (!handle) {
+#if defined(__amd64__)
+		if (cs_open(CS_ARCH_X86, CS_MODE_64, &handle) != CS_ERR_OK)
+			return FAULT_READ;
+#else
+		if (cs_open(CS_ARCH_X86, CS_MODE_32, &handle) != CS_ERR_OK)
+			return FAULT_READ;
+#endif
+		cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
+		insn = cs_malloc(handle);
+	}
+	if (!insn)
+		return FAULT_READ;
+
+	code = (const uint8_t *)pc;
+	if (cs_disasm_iter(handle, &code, &left, &a, insn) && insn->detail) {
+		cs_x86 *x = &insn->detail->x86;
+		for (i = 0; i < x->op_count; i++) {
+			cs_x86_op *op = &x->operands[i];
+			unsigned long ea;
+			if (op->type != X86_OP_MEM)
+				continue;
+			if (op->access & CS_AC_WRITE) any_write = 1;
+			if (op->access & CS_AC_READ)  any_read  = 1;
+			ea  = hurd_regval(u, op->mem.base);
+			if (op->mem.index != X86_REG_INVALID)
+				ea += hurd_regval(u, op->mem.index) * (unsigned long)op->mem.scale;
+			ea += (unsigned long)op->mem.disp;
+			/* The operand whose effective address lands on the faulting page is
+			 * the one that faulted -- disambiguates two-memory-operand ops. */
+			if ((ea & ~0xfffUL) == (fault & ~0xfffUL))
+				return (op->access & CS_AC_WRITE) ? FAULT_WRITE : FAULT_READ;
+		}
+		if (any_write) ret = FAULT_WRITE;
+		else if (any_read) ret = FAULT_READ;
+	}
+	return ret;
+}
+
 #elif defined(__i386__) || defined(__amd64__)
 
 static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *u)
