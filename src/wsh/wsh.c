@@ -8339,12 +8339,23 @@ int xalloc(lua_State * L)
 
 	if(!poison){	// If autoref, overwrite all the content with address of our own buffer
 
+		/*
+		 * Fill with 8-byte copies of the buffer base (ret). Use memcpy, not
+		 * *ptr2 = ret: when `size` is not a multiple of 8, ret (= pagebase -
+		 * size) is not 8-aligned, so a direct doubleword store traps
+		 * SIGBUS/BUS_ADRALN on strict-alignment targets (sparc64). That fault
+		 * is raised at startup, outside a fuzz trial, so the handler cannot
+		 * siglongjmp out of it -> it re-executes and loops forever, hanging the
+		 * annotate startup script (testfunc never gets defined). memcpy is
+		 * byte-wise (alignment-safe) and writes identical bytes on every arch,
+		 * so autoref content -- and SAL results elsewhere -- are unchanged.
+		 */
 		for(ptr2 = ptr; ptr2 < (unsigned long*)(ptr + sz) ; ptr2++){	// all 3 pages
-			*ptr2 = ret;
+			memcpy(ptr2, &ret, sizeof(ret));
 		}
 
-		for(ptr2 = ret; ptr2 < (unsigned long*)(ret + size) ; ptr2++){	// just our small allocade part
-			*ptr2 = ret;
+		for(ptr2 = ret; ptr2 < (unsigned long*)(ret + size) ; ptr2++){	// just our small allocated part
+			memcpy(ptr2, &ret, sizeof(ret));
 		}
 	}
 
