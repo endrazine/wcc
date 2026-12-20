@@ -508,13 +508,26 @@ function testfunc(f, num)
 	-- Row 3: All mapped path strings
 	-- Row 4: All mapped pattern-filled buffers
 	-- Row 5: Duplicate of row 3
+	-- SPARC blind-spot mitigation (env-gated; exact identity on every other
+	-- arch). glibc's SPARC str* comparators read operands with non-faulting
+	-- speculative loads (ldxa ... #ASI_PRIMARY_NO_FAULT) when either pointer is
+	-- unaligned; those return 0 on an unmapped page instead of trapping, so an
+	-- ODD poison marker (0x41414141) is never caught. An 8-byte-ALIGNED unmapped
+	-- marker takes the ordinary faulting-load path instead. WSH_PTR_ALIGN is
+	-- exported (=8) only for sparc by mk_sal_bench.sh; unset it is 1 and mk() is
+	-- the identity, so markers stay 0x4N4N4N4N byte-for-byte on all other boxes.
+	local ptr_align = tonumber(os.getenv("WSH_PTR_ALIGN") or "") or 1
+	local function mk(v)
+		if ptr_align > 1 then return v - (v % ptr_align) end
+		return v
+	end
 	testarg = {
-		arg1 = { 0x41414141, arg1rec, arg1s, arg1r, arg1s },
-		arg2 = { 0x42424242, arg2rec, arg2s, arg2r, arg2s },
-		arg3 = { 0x43434343, arg3rec, arg3s, arg3r, arg3s },
-		arg4 = { 0x44444444, arg4rec, arg4s, arg4r, arg4s },
-		arg5 = { 0x45454545, arg5rec, arg5s, arg5r, arg5s },
-		arg6 = { 0x46464646, arg6rec, arg6s, arg6r, arg6s }
+		arg1 = { mk(0x41414141), arg1rec, arg1s, arg1r, arg1s },
+		arg2 = { mk(0x42424242), arg2rec, arg2s, arg2r, arg2s },
+		arg3 = { mk(0x43434343), arg3rec, arg3s, arg3r, arg3s },
+		arg4 = { mk(0x44444444), arg4rec, arg4s, arg4r, arg4s },
+		arg5 = { mk(0x45454545), arg5rec, arg5s, arg5r, arg5s },
+		arg6 = { mk(0x46464646), arg6rec, arg6s, arg6r, arg6s }
 	}
 
 	local num_deterministic = 5
