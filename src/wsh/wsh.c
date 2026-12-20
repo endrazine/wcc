@@ -1765,6 +1765,23 @@ int scan_symbol(char *symbol, char *libname, int bind_hint)
 
 		retv = add_symbol(symbol, libname, htype, hbind, s->st_value, s->st_size, ret);
 		if(retv){return retv;}
+	} else if (ret) {
+		/*
+		 * IFUNC-resolved (or otherwise dladdr1-opaque) address. dlsym() gave a
+		 * valid runtime address but dladdr1() cannot describe it -- the glibc
+		 * case where the selected mem/str variant is a hidden/vector impl
+		 * (s390x STRCPY_Z13, ppc64 POWER variants, x86 __*_avx*). scan_syms()
+		 * has already created the callable Lua global, so without a matching
+		 * add_symbol() the function is CALLABLE but UNNAMED, and a fault in it
+		 * yields "SIG ?" with no TAG under loadbin(). Register the PUBLIC name
+		 * at the resolved address so fault attribution works. Only fires when
+		 * the dladdr1 path above did NOT add the symbol, so targets that
+		 * already resolve cleanly are unaffected.
+		 */
+		sbind = (bind_hint >= 0) ? (unsigned int)bind_hint : (unsigned int)STB_GLOBAL;
+		hbind = symbol_tobind(sbind);
+		retv = add_symbol(symbol, libname, "Function", hbind, ret, 0, ret);
+		if(retv){return retv;}
 #else
 	if (dladdr((void*)ret, &dli)) {
 		stype = 2; // Assume STT_FUNC
