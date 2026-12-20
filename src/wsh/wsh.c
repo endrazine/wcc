@@ -50,6 +50,9 @@
 #endif
 #include <dirent.h>
 #include <limits.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096	/* GNU/Hurd defines no fixed PATH_MAX; cap wsh path buffers */
+#endif
 #ifdef __linux__
 #include <linux/capability.h>
 #endif
