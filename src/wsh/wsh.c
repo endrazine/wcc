@@ -4716,6 +4716,19 @@ static ssize_t wsh_safe_read(void *dst,
     ssize_t n;
     size_t done = 0;
 
+#ifdef __GNU__
+    /* GNU/Hurd: the write()-to-pipe EFAULT probe below is not crash-safe
+     * here. Hurd's write() marshals the user buffer in-process (Mach IPC)
+     * instead of a kernel copyin that returns EFAULT, so an unmapped src is
+     * dereferenced and faults rather than returning -1 -- and this runs in
+     * libcall() post-processing, where a fault is fatal. No reliable
+     * in-process mapped-check exists, so decline: ret_copy_page_string()
+     * falls back to the integer path and never dereferences the pointer.
+     * Cosmetic only (return-value stringification); TAG/SAL data unaffected. */
+    (void)dst; (void)src; (void)len;
+    return -1;
+#endif
+
     if (len == 0)
         return 0;
 
