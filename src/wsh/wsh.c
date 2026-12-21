@@ -7462,7 +7462,13 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		{
 			uintptr_t _pc = get_fault_pc(u);
 			if (!was_in_call && (fault != FAULT_EXEC) && (fault != FAULT_UNKNOWN) && _pc && !msync((void *)(_pc & ~0xfffUL), getpagesize(), 0)) {
+#ifndef __GNU__
+				/* backtrace_symbols() mallocs; malloc() is not async-signal-safe.
+				 * On GNU/Hurd/Mach it corrupts/stalls the handler after a fault or
+				 * two (testfunc then stops early). It is diagnostic only, so skip
+				 * it there; TAG/SIG recording is unaffected. */
 				print_backtrace();
+#endif
 			}
 		}
 
