@@ -1398,7 +1398,11 @@ struct wsh_sparc64_sigcontext {
 
 static inline uintptr_t sparc_trap_pc(ucontext_t *u)
 {
+#if defined(__sun) || defined(__sun__)
+	return (uintptr_t)u->uc_mcontext.gregs[REG_PC];   /* Solaris: real ucontext_t; PC in gregs[] (sys/regset.h) */
+#else
 	return (uintptr_t)((const struct wsh_sparc64_sigcontext *)u)->tpc;
+#endif
 }
 
 static inline unsigned int sparc_classify_opcode(uint32_t insn)
