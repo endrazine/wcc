@@ -7480,6 +7480,23 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	*/
 	wsh->in_fault = 0;		// handled cleanly; clear the re-entrancy guard
 	errno = ENOTRECOVERABLE; /*EFAULT;*/
+#ifdef __GNU__
+	/* GNU/Hurd: SA_NODEFER is not honored as on Linux, and this longjmp
+	 * bypasses sigreturn without restoring the signal mask, so the fault
+	 * signal stays BLOCKED after recovery and the next fault is fatal
+	 * (testfunc then stops after one trial per function). Unblock the fault
+	 * signals here so each trial can fault and recover. sigprocmask() is
+	 * async-signal-safe. No-op on Linux/BSD, where they are already clear. */
+	{
+		sigset_t _reef;
+		sigemptyset(&_reef);
+		sigaddset(&_reef, SIGSEGV);
+		sigaddset(&_reef, SIGBUS);
+		sigaddset(&_reef, SIGABRT);
+		sigaddset(&_reef, SIGILL);
+		sigprocmask(SIG_UNBLOCK, &_reef, NULL);
+	}
+#endif
 	longjmp(wsh->longjmp_ptr, 1);
 }
 
