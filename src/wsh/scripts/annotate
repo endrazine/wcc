@@ -535,14 +535,27 @@ function testfunc(f, num)
 	-- Allocate status buffer once for waitpid()
 	local wstatus = malloc(4)
 
+	-- GNU/Hurd: a fork()'d trial child logs fine, but the PARENT then faults
+	-- unrecoverably in libcall post-processing (Mach fork corrupts the parent's
+	-- reflected-call state), truncating the run after ~1 trial. In-process
+	-- longjmp recovery works on Hurd, so WSH_NO_FORK=1 runs each trial
+	-- in-process. TAG records (C learn_proto) are unaffected; only lua-level
+	-- PoC logs may thin after a malloc-holding crash. Unset elsewhere -> every
+	-- other OS forks exactly as before.
+	local no_fork = (os.getenv("WSH_NO_FORK") ~= nil)
+
 	-- Run deterministic test cases (each in a forked child)
 	for n=1,num_deterministic do
-		local pid = fork()
-		if pid == 0 then
+		if no_fork then
 			pcall(annotate, f, testarg.arg1[n], testarg.arg2[n], testarg.arg3[n], testarg.arg4[n], testarg.arg5[n], testarg.arg6[n], 0, 0)
-			_exit(0)
+		else
+			local pid = fork()
+			if pid == 0 then
+				pcall(annotate, f, testarg.arg1[n], testarg.arg2[n], testarg.arg3[n], testarg.arg4[n], testarg.arg5[n], testarg.arg6[n], 0, 0)
+				_exit(0)
+			end
+			reap_trial(pid, wstatus)
 		end
-		reap_trial(pid, wstatus)
 	end
 
 	-- Run random test cases (each in a forked child)
@@ -563,12 +576,16 @@ function testfunc(f, num)
 		local r6 = math.random(num_deterministic)
 		local seed = math.random(1000)
 
-		local pid = fork()
-		if pid == 0 then
+		if no_fork then
 			pcall(annotate, f, testarg.arg1[r1], testarg.arg2[r2], testarg.arg3[r3], testarg.arg4[r4], testarg.arg5[r5], testarg.arg6[r6], seed, 50)
-			_exit(0)
+		else
+			local pid = fork()
+			if pid == 0 then
+				pcall(annotate, f, testarg.arg1[r1], testarg.arg2[r2], testarg.arg3[r3], testarg.arg4[r4], testarg.arg5[r5], testarg.arg6[r6], seed, 50)
+				_exit(0)
+			end
+			reap_trial(pid, wstatus)
 		end
-		reap_trial(pid, wstatus)
 	end
 
 	print(" [*] all tests done (" .. maxnum + num_deterministic .. " calls)")
