@@ -1795,10 +1795,9 @@ static unsigned long int resolve_addr(char *symbol, char *libname)
 		return -1;
 	}
 
-	dladdr((void *) ret, &dli);
 
 	// Is it the correct lib ?
-	if ((dli.dli_fname) && (libname) && (strlen(libname)) && (strncmp(libname, dli.dli_fname, strlen(libname)))) {
+	if (dladdr((void *) ret, &dli) && (dli.dli_fname) && (libname) && (strlen(libname)) && (strncmp(libname, dli.dli_fname, strlen(libname)))) {
 		ret = -1;
 	}
 
