@@ -665,6 +665,12 @@ static inline uintptr_t get_fault_pc(ucontext_t *u)
 	return (uintptr_t)u->sc_elr;   /* OpenBSD: ucontext_t aliases struct sigcontext */
 #elif defined(__NetBSD__)
 	return (uintptr_t)_UC_MACHINE_PC(u);   /* NetBSD: uc_mcontext.__gregs[_REG_PC] */
+#elif defined(__CHERI__)
+	/* CheriBSD (Morello): GPRs live in mc_capregs; the ELR is the capability
+	 * cap_elr (__uintcap_t). Kept as uintptr_t so a pure-capability build
+	 * preserves the valid code capability for the instruction read in
+	 * classify_fault(); a hybrid build sees a plain 64-bit address. */
+	return (uintptr_t)u->uc_mcontext.mc_capregs.cap_elr;   /* CheriBSD */
 #else
 	return (uintptr_t)u->uc_mcontext.mc_gpregs.gp_elr;   /* FreeBSD */
 #endif
