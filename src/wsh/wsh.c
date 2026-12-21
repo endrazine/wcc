@@ -601,8 +601,18 @@ static inline unsigned int classify_fault(int signal, siginfo_t *s, ucontext_t *
 			ea += (unsigned long)op->mem.disp;
 			/* The operand whose effective address lands on the faulting page is
 			 * the one that faulted -- disambiguates two-memory-operand ops. */
-			if ((ea & ~0xfffUL) == (fault & ~0xfffUL))
-				return (op->access & CS_AC_WRITE) ? FAULT_WRITE : FAULT_READ;
+			if ((ea & ~0xfffUL) == (fault & ~0xfffUL)) {
+				/* Trust capstone's per-operand access bits when it sets them
+				 * (i386 rep movs/stos, amd64 ERMS). */
+				if (op->access & (CS_AC_READ | CS_AC_WRITE))
+					return (op->access & CS_AC_WRITE) ? FAULT_WRITE : FAULT_READ;
+				/* capstone leaves access == 0 on the AVX/EVEX vector-store forms
+				 * glibc's amd64 memcpy/memset/strncpy pick for large counts. In
+				 * x86 two-operand encodings operand 0 is the destination, so a
+				 * faulting memory operand at index 0 is a write, a later one a
+				 * read. */
+				return (i == 0) ? FAULT_WRITE : FAULT_READ;
+			}
 		}
 		if (any_write) ret = FAULT_WRITE;
 		else if (any_read) ret = FAULT_READ;
