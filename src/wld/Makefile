@@ -16,7 +16,12 @@
 # any ELF (from any architecture/OS/endianness).
 #
 
+ifeq ($(shell uname -s),SunOS)
+# Solaris libc has no __stack_chk_guard/_fail symbol for -fstack-protector-all
+CFLAGS ?= -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fno-stack-protector -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic -D_FORTIFY_SOURCE=2 -O2
+else
 CFLAGS ?= -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fstack-protector-all -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic -D_FORTIFY_SOURCE=2 -O2
+endif
 
 # wld links libbfd + libiberty (binutils), present via binutils-dev on Linux but
 # absent from *BSD / Solaris base. wld.o itself has no bfd/iberty references

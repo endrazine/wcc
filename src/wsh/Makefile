@@ -52,7 +52,13 @@ DL := $(shell printf 'int main(void){return 0;}\n' > .wsh_dltest.c; if $(CC) .ws
 
 OBJLIB := ./lua/src/liblua.a $(MATHLIB) $(RUST_OBJ)
 
+ifeq ($(shell uname -s),SunOS)
+# Solaris ld rejects GNU -rdynamic / -Wl,-E; -Wl,-z,now gives eager binding and
+# the dynamic symbol table is exported by default, so reflection still works.
+CFLAGS := -W -Wall -Wextra -O0 -ggdb -g3 -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-int-conversion -I./include -I../../include/ -I./lua/src -Wl,-z,now
+else
 CFLAGS := -rdynamic -W -Wall -Wextra -O0 -ggdb -g3 -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-incompatible-pointer-types -Wno-int-conversion -I./include -rdynamic -I../../include/ -I./lua/src -Wl,-E -Wl,-z,now
+endif
 #OBJLIB := ./luajit-2.0/src/libluajit.a ./openlibm/libopenlibm.a
 
 unamem := $(shell uname -m)

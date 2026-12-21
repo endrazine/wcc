@@ -30,6 +30,9 @@
 */
 
 #include <libwitch/wsh.h>
+#if defined(__sun) || defined(__sun__)
+#define longjmp siglongjmp   /* Solaris: siglongjmp out of a handler to restore the signal mask */
+#endif
 #include <libwitch/wsh_functions.h>
 #include <libwitch/wsh_help.h>
 #include <libwitch/sigs.h>
@@ -1764,8 +1767,12 @@ static unsigned long int resolve_addr(char *symbol, char *libname)
 
 	handle = dlopen(libname, wsh->opt_global ? RTLD_NOW | RTLD_GLOBAL : RTLD_NOW);
 	if (!handle) {
+#if defined(__sun) || defined(__sun__)
+		return 0;	/* Solaris: skip un-dlopenable libs (e.g. ld.so.1, DF_1_NOOPEN) instead of aborting */
+#else
 		fprintf(stderr, "ERROR: %s\n", dlerror());
 		_Exit(EXIT_FAILURE);
+#endif
 	}
 
 	dlerror();		/* Clear any existing error */
@@ -1880,8 +1887,12 @@ int scan_symbol(char *symbol, char *libname, int bind_hint)
 
 	handle = dlopen(libname, wsh->opt_global ? RTLD_NOW | RTLD_GLOBAL : RTLD_NOW);
 	if (!handle) {
+#if defined(__sun) || defined(__sun__)
+		return 0;	/* Solaris: skip un-dlopenable libs (e.g. ld.so.1, DF_1_NOOPEN) instead of aborting */
+#else
 		fprintf(stderr, "ERROR: %s\n", dlerror());
 		_Exit(EXIT_FAILURE);
+#endif
 	}
 
 	dlerror();		/* Clear any existing error */
@@ -2371,6 +2382,10 @@ int scan_sections(char *fname, unsigned long int baseaddr)
 int shdr_callback(struct dl_phdr_info *info, size_t size, void *data)
 {
 	const char *libname = info->dlpi_name;
+#if defined(__sun) || defined(__sun__)
+	if (libname) { const char *b = strrchr(libname, 47); b = b ? b + 1 : libname;
+		if (strncmp(b, "ld.so", 5) == 0) return 0; }
+#endif
 	if((!libname) || (strlen(libname) < 2)){
 		// On musl, main program might have empty or short name
 		// Use selflib or a default name instead of skipping
@@ -6408,6 +6423,7 @@ inline void unset_align_flag(void)
 		"xor rax, 0x40000;"
 		"push rax;"
 		"popf;"
+		".att_syntax prefix;"
 	);
 #endif
 }
@@ -6423,6 +6439,7 @@ inline void set_align_flag(void)
 		"or rax, 0x40000;"
 		"push rax;"
 		"popf;"
+		".att_syntax prefix;"
 	);
 #endif
 }
@@ -6437,6 +6454,7 @@ inline void unset_trace_flag(void)
 		"xor rax, 0x100;"
 		"push rax;"
 		"popf;"
+		".att_syntax prefix;"
 	);
 #endif
 }
@@ -6452,6 +6470,7 @@ inline void set_trace_flag(void)
 		"or rax, 0x100;"
 		"push rax;"
 		"popf;"
+		".att_syntax prefix;"
 	);
 #endif
 }

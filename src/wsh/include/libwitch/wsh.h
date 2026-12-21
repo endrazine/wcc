@@ -62,7 +62,9 @@
 #ifdef __linux__
 #include <sys/sendfile.h>	/* Linux file->file sendfile(); FreeBSD's is socket-only */
 #endif
+#if !defined(__sun) && !defined(__sun__)
 #include <sys/ptrace.h>
+#endif
 
 #ifdef __GLIBC__
 #include <execinfo.h>
@@ -743,8 +745,16 @@ typedef struct wsh_t {
 	char *globals_filter_lib;		// Optional: only trace this library (GLOBALS_SCOPE_NAMED)
 	char *globals_target_lib;		// libname of last binary loaded via loadbin() (GLOBALS_SCOPE_TARGET)
 
+#if defined(__sun) || defined(__sun__)
+	sigjmp_buf longjmp_ptr_high;
+#else
 	jmp_buf longjmp_ptr_high;
+#endif
+#if defined(__sun) || defined(__sun__)
+	sigjmp_buf longjmp_ptr;
+#else
 	jmp_buf longjmp_ptr;
+#endif
 
 	unsigned int interrupted;
 	unsigned int longjmp_ptr_high_cnt;

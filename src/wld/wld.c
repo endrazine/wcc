@@ -33,6 +33,9 @@
 */
 
 
+#if defined(__sun) || defined(__sun__)
+#include <sys/link.h>
+#endif
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
