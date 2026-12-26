@@ -4828,11 +4828,9 @@ static int ret_copy_page_string(const void *ptr,
             unsigned char c = buf[done + i];
 
             if (c == '\0') {
-#ifdef HAS_ASAN
-                if (done + i == 0)
-                    return 0;
-#endif
-                return 1;
+                /* An empty string carries no text: return the address, or
+                 * the pointer is lost and eg. free(calloc(1, 16)) breaks. */
+                return (done + i) ? 1 : 0;
             }
 
             if (c > 0x7f)
@@ -5078,6 +5076,16 @@ static int libcall(lua_State * L)
 	*/
 	/* create result table */
 	lua_newtable(L);
+
+	/**
+	* Push raw return value to lua table: the first return value is converted
+	* to a Lua string when it points to (non-empty) ASCII data, which
+	* loses the address. ctx.retptr always holds it, eg:
+	*   s, ctx = strdup("hello"); free(ctx.retptr)
+	*/
+	lua_pushstring(L, "retptr");		/* push key */
+	lua_pushinteger(L, (lua_Integer)(uintptr_t)ret);
+        lua_settable(L, -3);
 
 	/**
 	* Push errno to lua table
