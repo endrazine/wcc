@@ -169,6 +169,7 @@ int main(int argc, char **argv)
 	target = realpath(argv[optind], 0);
 
 	mk_lib(target, noinit_flag, strip_vernum_flag, no_now_flag, use_segments_flag);
+	free(target);
 
 	return 0;
 }
