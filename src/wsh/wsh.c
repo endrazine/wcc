@@ -6416,6 +6416,19 @@ char *signaltoname(int signal)
 }
 
 
+/*
+ * The asm blocks below switch the assembler to Intel syntax. On Linux/x86_64
+ * wsh is built with -masm=intel, so the compiler's own output is Intel syntax
+ * and the switch must NOT be undone: resetting to AT&T breaks every following
+ * instruction. Solaris builds without -masm=intel (uname -m is i86pc) and does
+ * need the reset.
+ */
+#ifdef __sun
+#define ASM_SYNTAX_RESET ".att_syntax prefix;"
+#else
+#define ASM_SYNTAX_RESET ""
+#endif
+
 inline void unset_align_flag(void)
 {
 #ifdef __amd64__
@@ -6426,7 +6439,7 @@ inline void unset_align_flag(void)
 		"xor rax, 0x40000;"
 		"push rax;"
 		"popf;"
-		".att_syntax prefix;"
+		ASM_SYNTAX_RESET
 	);
 #endif
 }
@@ -6442,7 +6455,7 @@ inline void set_align_flag(void)
 		"or rax, 0x40000;"
 		"push rax;"
 		"popf;"
-		".att_syntax prefix;"
+		ASM_SYNTAX_RESET
 	);
 #endif
 }
@@ -6457,7 +6470,7 @@ inline void unset_trace_flag(void)
 		"xor rax, 0x100;"
 		"push rax;"
 		"popf;"
-		".att_syntax prefix;"
+		ASM_SYNTAX_RESET
 	);
 #endif
 }
@@ -6473,7 +6486,7 @@ inline void set_trace_flag(void)
 		"or rax, 0x100;"
 		"push rax;"
 		"popf;"
-		".att_syntax prefix;"
+		ASM_SYNTAX_RESET
 	);
 #endif
 }
