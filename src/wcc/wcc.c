@@ -2143,6 +2143,7 @@ int fixup_strtab_and_symtab(ctx_t *ctx)
 
 				// generate new symbol name from old one
 				globalstrtab = realloc(globalstrtab, globalstrtablen + strlen(sname) + 5);
+				sname = (char *) (globalstrtab + s->st_name);	// realloc() may have moved the table
 				sprintf(globalstrtab + globalstrtablen, "old_%s", sname);
 				s->st_name = globalstrtablen;
 				globalstrtablen += strlen(globalstrtab + globalstrtablen) + 1;
