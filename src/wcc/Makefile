@@ -45,6 +45,11 @@ ZSTDLIB := $(shell \
   elif $(CC) -fpie -pie $$t/zs.c -lzstd       -o $$t/zs 2>/dev/null; then echo -lzstd; \
   fi; rm -f $$t/zs.c $$t/zs 2>/dev/null)
 
+WCC_PIE :=
+ifneq (,$(findstring hppa,$(shell $(CC) -dumpmachine)))
+WCC_PIE := -no-pie      # PA-RISC: static libsframe.a's DPREL21L reloc is PIE-hostile;
+endif                   # binutils ICEs linking it into a PIE. wcc needn't be a PIE.
+
 CFLAGS := -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fstack-protector-all -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic  -O0 -ggdb -g3 -lbfd
 #-D_FORTIFY_SOURCE=2 -O2
 
@@ -52,7 +57,7 @@ WCC :=  ./wcc
 FILE := file
 
 all::
-	$(CC) $(CFLAGS) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty $(ZSTDLIB) -lelf $(ELF_EXTRA_LIBS) -lcapstone
+	$(CC) $(CFLAGS) $(WCC_PIE) wcc.c -o wcc -l:libbfd.a $(SFRAMELIB) -lz -ldl -liberty $(ZSTDLIB) -lelf $(ELF_EXTRA_LIBS) -lcapstone
 #	$(CC) $(CFLAGS) -m32 -Wl,-rpath /home/jonathan/solution-exp/unlinking/awareness/self/wcc/src/wcc/lib32/  wcc.c -o wcc32 -lelf $(ELF_EXTRA_LIBS) ./lib32/libbfd-2.24-system.so ./lib32/libcapstone.so.3
 
 	cp wcc ../../bin/  || :
