@@ -30,6 +30,7 @@
 */
 
 #include <libwitch/wsh.h>
+#include <termios.h>
 #if defined(__sun) || defined(__sun__)
 #define longjmp siglongjmp   /* Solaris: siglongjmp out of a handler to restore the signal mask */
 #endif
@@ -298,6 +299,11 @@ extern wsh_t *wsh;
 *                     recorded as its first signal / fault address / reason.
 * wsh_internal_fault: an internal fault already happened in this libcall();
 *                     a second one aborts instead of looping.
+* wsh_jmp_ok        : wsh->longjmp_ptr points into a live libcall() frame. Once
+*                     libcall() has returned that frame is gone, and jumping to
+*                     it is undefined (glibc: "longjmp causes uninitialized
+*                     stack frame", which aborts, faults again, and loops).
+* wsh_jmp_high_ok   : same for wsh->longjmp_ptr_high (the shell loop).
 * wsh_call_timeout  : per-call timeout in seconds (env WSH_TIMEOUT, default 3).
 *                     Slow targets (e.g. 580MHz MIPS with FPU emulation) need
 *                     much more than the x86-tuned default.
@@ -305,6 +311,10 @@ extern wsh_t *wsh;
 static volatile sig_atomic_t wsh_in_call = 0;
 static volatile sig_atomic_t wsh_in_post = 0;
 static volatile sig_atomic_t wsh_internal_fault = 0;
+static volatile sig_atomic_t wsh_jmp_ok = 0;
+static volatile sig_atomic_t wsh_jmp_high_ok = 0;
+static struct termios wsh_tty;
+static volatile sig_atomic_t wsh_tty_saved = 0;
 static unsigned int wsh_call_timeout = 3;
 
 /* Portable fault-access classification
@@ -4863,6 +4873,14 @@ static int libcall(lua_State * L)
 	wsh_in_post = 0;
 	wsh_internal_fault = 0;
 
+	// Same for its recovery point: a nested call overwrites longjmp_ptr.
+	__typeof__(wsh->longjmp_ptr) saved_jmp;
+	sig_atomic_t saved_jmp_ok = wsh_jmp_ok;
+	if (saved_jmp_ok) {
+		memcpy(&saved_jmp, &wsh->longjmp_ptr, sizeof(saved_jmp));
+	}
+	wsh_jmp_ok = 0;
+
 	alarm(wsh_call_timeout);
 
 	for (i = 0; i < 10; i++) {
@@ -4906,6 +4924,7 @@ static int libcall(lua_State * L)
 	wsh->interrupted = 0;
 
 	if (!sigsetjmp(wsh->longjmp_ptr, 1)){ // This is executed only the first time // save stack context + signals
+		wsh_jmp_ok = 1;
 
 		// Save address of base pointer
 		base_ptr = __builtin_frame_address(0);
@@ -5347,6 +5366,13 @@ static int libcall(lua_State * L)
 	}
 	lua_pop(L,1);
 
+	// This frame is about to disappear: restore the caller's recovery point,
+	// or mark that there is none.
+	wsh_jmp_ok = 0;
+	if (saved_jmp_ok) {
+		memcpy(&wsh->longjmp_ptr, &saved_jmp, sizeof(saved_jmp));
+		wsh_jmp_ok = 1;
+	}
 	wsh_in_post = saved_post;
 
 	return 2;
@@ -6651,6 +6677,29 @@ void alarmhandler(int signal, siginfo_t * s, void *u)
 	longjmp(wsh->longjmp_ptr, 1);
 }
 
+/**
+* Leave a signal handler for a recovery point that still exists: the running
+* libcall() if any, else the shell loop, else exit. After SIGABRT outside a call
+* the heap is damaged or its lock is held, so the shell cannot be resumed.
+* Async-signal-safe.
+*/
+static void __attribute__((noreturn)) wsh_recover(int signal)
+{
+	static const char msg[] = "\n[WSH] fatal signal outside of a library call, cannot recover: exiting\n";
+
+	if (wsh_jmp_ok) {
+		longjmp(wsh->longjmp_ptr, 1);
+	}
+	if ((signal != SIGABRT) && wsh_jmp_high_ok) {
+		longjmp(wsh->longjmp_ptr_high, 1);
+	}
+	if (wsh_tty_saved) {	// the prompt puts the terminal in raw mode
+		tcsetattr(STDIN_FILENO, TCSANOW, &wsh_tty);
+	}
+	write(STDERR_FILENO, msg, sizeof(msg) - 1);
+	_Exit(EXIT_FAILURE);
+}
+
 void inthandler(int signal, siginfo_t * s, void *u)
 {
 	write(1, MAGENTA, strlen(MAGENTA));
@@ -6661,7 +6710,7 @@ void inthandler(int signal, siginfo_t * s, void *u)
 	if(wsh->interrupted++ < 2){
 		wsh_in_call = 0;
 		alarm(0);				// was alarm(1): re-armed the timeout loop
-		longjmp(wsh->longjmp_ptr, 1);		// Soft interrupt
+		wsh_recover(signal);			// Soft interrupt
 	}else{
 		alarm(0);
 		longjmp(wsh->longjmp_ptr_high, 1);	// Hard interrupt
@@ -7395,7 +7444,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		}
 		wsh_internal_fault = 1;
 		errno = ENOTRECOVERABLE;
-		longjmp(wsh->longjmp_ptr, 1);
+		wsh_recover(signal);
 	}
 
 	// The call under test is over: stop its timeout so a slow fault report
@@ -7404,6 +7453,12 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	sig_atomic_t was_in_call = wsh_in_call;	/* snapshot before clearing */
 	wsh_in_call = 0;
 	alarm(0);
+
+	// No call to go back to and the heap is unusable: do not even try to
+	// print the report below, it allocates memory.
+	if ((signal == SIGABRT) && !wsh_jmp_ok) {
+		wsh_recover(signal);
+	}
 
 	/**
 	* Re-entrancy guard. If we fault again WHILE already handling a crash
@@ -7415,7 +7470,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 	if (wsh->in_fault) {
 		wsh->in_fault = 0;
 		errno = ENOTRECOVERABLE;
-		longjmp(wsh->longjmp_ptr, 1);
+		wsh_recover(signal);
 	}
 	wsh->in_fault = 1;
 
@@ -7575,7 +7630,7 @@ void sighandler(int signal, siginfo_t * s, void *ptr)
 		sigprocmask(SIG_UNBLOCK, &_reef, NULL);
 	}
 #endif
-	longjmp(wsh->longjmp_ptr, 1);
+	wsh_recover(signal);
 }
 
 /**
@@ -9513,9 +9568,18 @@ int wsh_run(void)
 	/**
 	* Run a lua shell
 	*/
+	if (!tcgetattr(STDIN_FILENO, &wsh_tty)) {
+		wsh_tty_saved = 1;
+	}
 	if (!sigsetjmp(wsh->longjmp_ptr_high, 1)){ // This is executed only the first time // save stack context + signals
+		wsh_jmp_high_ok = 1;
 		run_shell(wsh->L);
 	}else{
+		// Any libcall() that was running has been abandoned
+		wsh_jmp_ok = 0;
+		wsh_in_call = 0;
+		wsh_in_post = 0;
+		wsh->in_fault = 0;
 		if(wsh->longjmp_ptr_high_cnt++ < 3){
 			printf("RESTORING FROM SANE STACK STATE (%u/3)\n", wsh->longjmp_ptr_high_cnt);
 			run_shell(wsh->L);
@@ -9525,6 +9589,7 @@ int wsh_run(void)
 		}
 	}
 
+	wsh_jmp_high_ok = 0;
 	lua_close(wsh->L);	/* Clean up, free the Lua state var */
 	return 0;
 

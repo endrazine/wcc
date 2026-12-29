@@ -30,8 +30,8 @@
 SFRAME_MA := $(shell $(CC) -print-multiarch 2>/dev/null)
 SFRAMELIB := $(shell \
   t=$$(mktemp -d 2>/dev/null || echo /tmp); echo 'int main(void){return 0;}' > $$t/sf.c; \
-  if   $(CC) $$t/sf.c -l:libsframe.a -o $$t/sf 2>/dev/null; then echo -l:libsframe.a; \
-  elif $(CC) $$t/sf.c -lsframe       -o $$t/sf 2>/dev/null; then echo -lsframe; \
+  if   $(CC) -fpie -pie $$t/sf.c -l:libsframe.a -o $$t/sf 2>/dev/null; then echo -l:libsframe.a; \
+  elif $(CC) -fpie -pie $$t/sf.c -lsframe       -o $$t/sf 2>/dev/null; then echo -lsframe; \
   else so=$$(ls /usr/lib/$(SFRAME_MA)/libsframe.so.* /usr/lib/libsframe.so.* 2>/dev/null | head -n1); \
        if [ -n "$$so" ] && $(CC) $$t/sf.c "$$so" -o $$t/sf 2>/dev/null; then echo "$$so"; fi; \
   fi; rm -f $$t/sf.c $$t/sf 2>/dev/null)
@@ -41,8 +41,8 @@ SFRAMELIB := $(shell \
 # available, mirroring SFRAMELIB above, so hosts without libzstd still build.
 ZSTDLIB := $(shell \
   t=$$(mktemp -d 2>/dev/null || echo /tmp); echo 'int main(void){return 0;}' > $$t/zs.c; \
-  if   $(CC) $$t/zs.c -l:libzstd.a -o $$t/zs 2>/dev/null; then echo -l:libzstd.a; \
-  elif $(CC) $$t/zs.c -lzstd       -o $$t/zs 2>/dev/null; then echo -lzstd; \
+  if   $(CC) -fpie -pie $$t/zs.c -l:libzstd.a -o $$t/zs 2>/dev/null; then echo -l:libzstd.a; \
+  elif $(CC) -fpie -pie $$t/zs.c -lzstd       -o $$t/zs 2>/dev/null; then echo -lzstd; \
   fi; rm -f $$t/zs.c $$t/zs 2>/dev/null)
 
 CFLAGS := -W -Wall -Wno-discarded-qualifiers -Wno-int-conversion -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -fpie -pie -fPIC -g3 -ggdb -I../../include  -I./include/sflib/ -I./include -I../../include/  -Wno-incompatible-pointer-types  -fstack-protector-all -Wl,-z,relro,-z,now -DPACKAGE -DPACKAGE_VERSION -rdynamic  -O0 -ggdb -g3 -lbfd
